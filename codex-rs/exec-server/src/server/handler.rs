@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::sync::Mutex as StdMutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
@@ -50,7 +49,7 @@ use crate::server::session_registry::SessionRegistry;
 pub(crate) struct ExecServerHandler {
     session_registry: Arc<SessionRegistry>,
     notifications: RpcNotificationSender,
-    session: StdMutex<Option<SessionHandle>>,
+    session: std::sync::Mutex<Option<SessionHandle>>,
     active_body_stream_ids: Mutex<HashSet<String>>,
     background_task_shutdown: CancellationToken,
     background_tasks: TaskTracker,
@@ -68,7 +67,7 @@ impl ExecServerHandler {
         Self {
             session_registry,
             notifications,
-            session: StdMutex::new(None),
+            session: std::sync::Mutex::new(None),
             active_body_stream_ids: Mutex::new(HashSet::new()),
             background_task_shutdown: CancellationToken::new(),
             background_tasks: TaskTracker::new(),
@@ -123,7 +122,10 @@ impl ExecServerHandler {
             .session
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(session);
-        Ok(InitializeResponse { session_id })
+        Ok(InitializeResponse {
+            session_id,
+            codex_home: crate::codex_home::default_codex_home()?,
+        })
     }
 
     pub(crate) fn initialized(&self) -> Result<(), String> {

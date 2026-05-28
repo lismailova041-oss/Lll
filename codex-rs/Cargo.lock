@@ -1940,6 +1940,7 @@ dependencies = [
  "codex-protocol",
  "codex-rmcp-client",
  "codex-rollout",
+ "codex-runtime-install",
  "codex-sandboxing",
  "codex-shell-command",
  "codex-state",
@@ -3596,6 +3597,25 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "codex-runtime-install"
+version = "0.0.0"
+dependencies = [
+ "codex-app-server-protocol",
+ "codex-exec-server",
+ "codex-protocol",
+ "codex-utils-absolute-path",
+ "pretty_assertions",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tokio-util",
  "tracing",
  "uuid",
 ]
