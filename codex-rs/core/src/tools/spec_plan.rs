@@ -62,6 +62,7 @@ use codex_protocol::openai_models::ConfigShellToolType;
 use codex_protocol::openai_models::InputModality;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
+use codex_protocol::protocol::UsageContributor;
 use codex_tools::DiscoverableTool;
 use codex_tools::ResponsesApiNamespace;
 use codex_tools::ResponsesApiNamespaceTool;
@@ -80,6 +81,7 @@ use codex_tools::request_user_input_available_modes;
 use codex_tools::shell_command_backend_for_features;
 use codex_tools::shell_type_for_model_and_features;
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 use tracing::warn;
@@ -146,14 +148,25 @@ pub(crate) fn build_tool_router(
     turn_context: &TurnContext,
     params: ToolRouterParams<'_>,
 ) -> ToolRouter {
-    let (model_visible_specs, registry) = build_tool_specs_and_registry(turn_context, params);
-    ToolRouter::from_parts(registry, model_visible_specs)
+    let (model_visible_specs, registry, usage_contributors, usage_contributors_by_tool_name) =
+        build_tool_specs_and_registry(turn_context, params);
+    ToolRouter::from_parts(
+        registry,
+        model_visible_specs,
+        usage_contributors,
+        usage_contributors_by_tool_name,
+    )
 }
 
 fn build_tool_specs_and_registry(
     turn_context: &TurnContext,
     params: ToolRouterParams<'_>,
-) -> (Vec<ToolSpec>, ToolRegistry) {
+) -> (
+    Vec<ToolSpec>,
+    ToolRegistry,
+    Vec<crate::usage::UsagePromptContributor>,
+    HashMap<ToolName, Vec<codex_protocol::protocol::UsageContributor>>,
+) {
     let ToolRouterParams {
         mcp_tools,
         deferred_mcp_tools,
@@ -183,12 +196,18 @@ fn build_tool_specs_and_registry(
 fn build_model_visible_specs_and_registry(
     turn_context: &TurnContext,
     planned_tools: PlannedTools,
-) -> (Vec<ToolSpec>, ToolRegistry) {
+) -> (
+    Vec<ToolSpec>,
+    ToolRegistry,
+    Vec<crate::usage::UsagePromptContributor>,
+    HashMap<ToolName, Vec<codex_protocol::protocol::UsageContributor>>,
+) {
     let PlannedTools {
         runtimes,
         hosted_specs,
     } = planned_tools;
     let mut specs = Vec::new();
+    let mut usage_contributors_by_tool_name = HashMap::new();
     let mut seen_tool_names = HashSet::new();
     for runtime in &runtimes {
         let tool_name = runtime.tool_name();
@@ -196,10 +215,18 @@ fn build_model_visible_specs_and_registry(
             continue;
         }
         let exposure = runtime.exposure();
+        let runtime_usage_contributors = runtime.usage_contributors();
+        if !runtime_usage_contributors.is_empty() {
+            usage_contributors_by_tool_name
+                .insert(tool_name.clone(), runtime_usage_contributors.clone());
+        }
         if exposure.is_direct() && !is_hidden_by_code_mode_only(turn_context, &tool_name, exposure)
         {
-            let spec = runtime.spec();
-            specs.push(spec_for_model_request(turn_context, exposure, spec));
+            let spec = spec_for_model_request(turn_context, exposure, runtime.spec());
+            if !namespace_tools_enabled(turn_context) && matches!(spec, ToolSpec::Namespace(_)) {
+                continue;
+            }
+            specs.push(spec);
         }
     }
     for spec in hosted_specs {
@@ -213,14 +240,65 @@ fn build_model_visible_specs_and_registry(
     }
 
     let registry = ToolRegistry::from_tools(runtimes);
-    let model_visible_specs = merge_into_namespaces(specs)
+    let model_visible_specs: Vec<ToolSpec> = merge_into_namespaces(specs)
         .into_iter()
         .filter(|spec| {
             namespace_tools_enabled(turn_context) || !matches!(spec, ToolSpec::Namespace(_))
         })
         .collect();
+    let usage_contributors =
+        prompt_usage_contributors(&model_visible_specs, &usage_contributors_by_tool_name);
 
-    (model_visible_specs, registry)
+    (
+        model_visible_specs,
+        registry,
+        usage_contributors,
+        usage_contributors_by_tool_name,
+    )
+}
+
+fn prompt_usage_contributors(
+    specs: &[ToolSpec],
+    contributors_by_tool_name: &HashMap<ToolName, Vec<UsageContributor>>,
+) -> Vec<crate::usage::UsagePromptContributor> {
+    let mut prompt_contributors = Vec::new();
+    for spec in specs {
+        let mut spec_contributors = Vec::new();
+        match spec {
+            ToolSpec::Namespace(namespace) => {
+                for tool in &namespace.tools {
+                    let ResponsesApiNamespaceTool::Function(tool) = tool;
+                    let tool_name = ToolName::namespaced(&namespace.name, &tool.name);
+                    if let Some(contributors) = contributors_by_tool_name.get(&tool_name) {
+                        for contributor in contributors {
+                            if !spec_contributors.contains(contributor) {
+                                spec_contributors.push(contributor.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            ToolSpec::Function(_)
+            | ToolSpec::ToolSearch { .. }
+            | ToolSpec::ImageGeneration { .. }
+            | ToolSpec::WebSearch { .. }
+            | ToolSpec::Freeform(_) => {
+                if let Some(contributors) =
+                    contributors_by_tool_name.get(&ToolName::plain(spec.name()))
+                {
+                    spec_contributors.extend(contributors.iter().cloned());
+                }
+            }
+        }
+        let source_estimated_tokens = crate::usage::estimate_serialized_tokens(spec);
+        prompt_contributors.extend(spec_contributors.into_iter().map(|contributor| {
+            crate::usage::UsagePromptContributor {
+                contributor,
+                source_estimated_tokens,
+            }
+        }));
+    }
+    prompt_contributors
 }
 
 fn spec_for_model_request(
@@ -392,6 +470,7 @@ fn build_code_mode_executors(
 
     let mut code_mode_nested_tool_specs = Vec::new();
     let mut exec_prompt_tool_specs = Vec::new();
+    let mut exec_prompt_usage_contributors = Vec::new();
     for executor in executors {
         let exposure = executor.exposure();
         if exposure == ToolExposure::DirectModelOnly {
@@ -405,6 +484,11 @@ fn build_code_mode_executors(
 
         if exposure != ToolExposure::Deferred {
             exec_prompt_tool_specs.push(spec.clone());
+            for contributor in executor.usage_contributors() {
+                if !exec_prompt_usage_contributors.contains(&contributor) {
+                    exec_prompt_usage_contributors.push(contributor);
+                }
+            }
         }
         code_mode_nested_tool_specs.push(spec);
     }
@@ -424,6 +508,7 @@ fn build_code_mode_executors(
                 deferred_tools_available,
             ),
             code_mode_nested_tool_specs,
+            exec_prompt_usage_contributors,
         )),
         Arc::new(CodeModeWaitHandler),
     ]

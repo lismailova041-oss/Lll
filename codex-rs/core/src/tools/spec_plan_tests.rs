@@ -48,6 +48,8 @@ struct ToolPlanProbe {
     visible_specs: Vec<ToolSpec>,
     visible_names: Vec<String>,
     namespace_functions: BTreeMap<String, Vec<String>>,
+    prompt_usage_contributor_labels: Vec<String>,
+    tool_usage_contributor_labels: BTreeMap<String, Vec<String>>,
     registered_names: Vec<String>,
     exposures: BTreeMap<String, ToolExposure>,
 }
@@ -84,6 +86,26 @@ impl ToolPlanProbe {
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>();
+        let prompt_usage_contributor_labels = router
+            .usage_contributors()
+            .iter()
+            .map(|contributor| contributor.contributor.label.clone())
+            .collect::<Vec<_>>();
+        let tool_usage_contributor_labels = registered_tool_names
+            .iter()
+            .filter_map(|name| {
+                let contributors = router.usage_contributors_for_tool_name(name);
+                (!contributors.is_empty()).then(|| {
+                    (
+                        name.to_string(),
+                        contributors
+                            .iter()
+                            .map(|contributor| contributor.label.clone())
+                            .collect::<Vec<_>>(),
+                    )
+                })
+            })
+            .collect::<BTreeMap<_, _>>();
         let exposures = registered_tool_names
             .iter()
             .filter_map(|name| {
@@ -97,6 +119,8 @@ impl ToolPlanProbe {
             visible_specs,
             visible_names,
             namespace_functions,
+            prompt_usage_contributor_labels,
+            tool_usage_contributor_labels,
             registered_names,
             exposures,
         }
@@ -150,6 +174,12 @@ impl ToolPlanProbe {
     fn namespace_function_names(&self, namespace: &str) -> &[String] {
         self.namespace_functions
             .get(namespace)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    fn tool_usage_contributor_labels(&self, tool_name: &str) -> &[String] {
+        self.tool_usage_contributor_labels
+            .get(tool_name)
             .map_or(&[], Vec::as_slice)
     }
 
@@ -490,6 +520,26 @@ async fn mcp_and_tool_search_follow_direct_and_deferred_tool_exposure() {
         direct_mcp.namespace_function_names("mcp__direct"),
         &["lookup".to_string()]
     );
+    assert_eq!(
+        direct_mcp.prompt_usage_contributor_labels,
+        vec!["direct".to_string()]
+    );
+
+    let merged_mcp = probe_with(
+        |_| {},
+        ToolPlanInputs {
+            mcp_tools: Some(vec![
+                mcp_tool("merged", "mcp__merged", "lookup"),
+                mcp_tool("merged", "mcp__merged", "search"),
+            ]),
+            ..ToolPlanInputs::default()
+        },
+    )
+    .await;
+    assert_eq!(
+        merged_mcp.prompt_usage_contributor_labels,
+        vec!["merged".to_string()]
+    );
 
     let searchable_mcp = ToolPlanInputs {
         deferred_mcp_tools: Some(vec![mcp_tool("searchable", "mcp__searchable", "lookup")]),
@@ -533,6 +583,22 @@ async fn mcp_and_tool_search_follow_direct_and_deferred_tool_exposure() {
     .await;
     bedrock_namespace_capability.assert_visible_contains(&["tool_search"]);
 
+    let bedrock_namespace_spec = probe_with(
+        |turn| {
+            use_bedrock_provider(turn);
+        },
+        ToolPlanInputs {
+            mcp_tools: Some(vec![mcp_tool("bedrock", "mcp__bedrock__", "lookup")]),
+            ..ToolPlanInputs::default()
+        },
+    )
+    .await;
+    bedrock_namespace_spec.assert_visible_contains(&["mcp__bedrock__"]);
+    assert_eq!(
+        bedrock_namespace_spec.prompt_usage_contributor_labels,
+        vec!["bedrock".to_string()]
+    );
+
     let enabled = probe_with(
         |turn| {
             turn.model_info.supports_search_tool = true;
@@ -541,10 +607,12 @@ async fn mcp_and_tool_search_follow_direct_and_deferred_tool_exposure() {
     )
     .await;
     enabled.assert_visible_contains(&["tool_search"]);
-    enabled.assert_registered_contains(&[
-        "tool_search",
-        &ToolName::namespaced("mcp__searchable", "lookup").to_string(),
-    ]);
+    let searchable_tool_name = ToolName::namespaced("mcp__searchable", "lookup").to_string();
+    enabled.assert_registered_contains(&["tool_search", searchable_tool_name.as_str()]);
+    assert_eq!(
+        enabled.tool_usage_contributor_labels(&searchable_tool_name),
+        ["searchable".to_string()].as_slice()
+    );
 }
 
 #[tokio::test]
@@ -706,6 +774,7 @@ async fn code_mode_only_exposes_code_executor_and_hides_nested_tools() {
             set_features(turn, &[Feature::CodeMode, Feature::CodeModeOnly]);
         },
         ToolPlanInputs {
+            mcp_tools: Some(vec![mcp_tool("nested", "mcp__nested", "lookup")]),
             dynamic_tools: vec![dynamic_tool(
                 Some("codex_app"),
                 "lookup",
@@ -722,6 +791,10 @@ async fn code_mode_only_exposes_code_executor_and_hides_nested_tools() {
     assert_eq!(
         code_mode_only.namespace_function_names("codex_app"),
         Vec::<String>::new().as_slice()
+    );
+    assert_eq!(
+        code_mode_only.prompt_usage_contributor_labels,
+        vec!["nested".to_string()]
     );
 }
 
