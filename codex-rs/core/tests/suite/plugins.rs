@@ -501,6 +501,9 @@ async fn selected_skill_rewaits_for_app_after_installing_mcp_dependency() -> Res
         Some(Duration::from_secs(/*secs*/ 2)),
     )
     .await?;
+    let dependency_server = start_mock_server().await;
+    AppsTestServer::mount_with_connector_name(&dependency_server, "Dependency").await?;
+    let dependency_url = format!("{}/api/codex/apps", dependency_server.uri());
     let mock = mount_sse_once(
         &server,
         sse(vec![ev_response_created("resp-1"), ev_completed("resp-1")]),
@@ -516,7 +519,6 @@ async fn selected_skill_rewaits_for_app_after_installing_mcp_dependency() -> Res
     .expect("write plugin app skill");
     let skill_agents_dir = skill_path.parent().expect("skill dir").join("agents");
     std::fs::create_dir_all(&skill_agents_dir).expect("create skill agents dir");
-    let dependency_url = format!("{}/api/codex/apps", server.uri());
     std::fs::write(
         skill_agents_dir.join("openai.yaml"),
         format!(
