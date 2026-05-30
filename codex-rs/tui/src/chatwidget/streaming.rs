@@ -157,10 +157,11 @@ impl ChatWidget {
         self.transcript.saw_plan_item_this_turn = true;
         let (finalized_streamed_cell, consolidated_plan_source) =
             if let Some(mut controller) = self.plan_stream_controller.take() {
-                let had_live_tail = controller.has_live_tail();
+                let hold_live_tail_for_reflow = controller.has_live_tail()
+                    && self.config.features.enabled(Feature::TerminalResizeReflow);
                 self.clear_active_stream_tail();
                 let (cell, source) = controller.finalize();
-                if had_live_tail {
+                if hold_live_tail_for_reflow {
                     (None, source)
                 } else {
                     (cell, source)
@@ -170,17 +171,12 @@ impl ChatWidget {
             };
         if let Some(cell) = finalized_streamed_cell {
             self.add_boxed_history(cell);
-            // TODO: Replace streamed output with the final plan item text if plan streaming is
-            // removed or if we need to reconcile mismatches between streamed and final content.
-            if let Some(source) = consolidated_plan_source {
-                self.app_event_tx
-                    .send(AppEvent::ConsolidateProposedPlan(source));
-            }
-        } else if !plan_text.is_empty() {
-            self.add_to_history(history_cell::new_proposed_plan(plan_text, &self.config.cwd));
-        } else if let Some(source) = consolidated_plan_source {
+        }
+        if let Some(source) = consolidated_plan_source {
             self.app_event_tx
                 .send(AppEvent::ConsolidateProposedPlan(source));
+        } else if !plan_text.is_empty() {
+            self.add_to_history(history_cell::new_proposed_plan(plan_text, &self.config.cwd));
         }
         if should_restore_after_stream {
             self.status_state.pending_status_indicator_restore = true;
