@@ -17,6 +17,7 @@
 
 use std::any::TypeId;
 use std::cell::Cell as StdCell;
+use std::cell::RefCell;
 use std::io::Result;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -38,10 +39,16 @@ use crate::history_cell::UserHistoryCell;
 use crate::key_hint;
 use crate::key_hint::KeyBinding;
 use crate::key_hint::KeyBindingListExt;
+use crate::key_hint::is_plain_text_key_event;
 use crate::keymap::PagerKeymap;
+use crate::pager_overlay_search::SearchCorpus;
+use crate::pager_overlay_search::SearchCorpusKey;
+use crate::pager_overlay_search::SearchMatch;
+use crate::pager_overlay_search::transcript_search_lines;
 use crate::render::Insets;
 use crate::render::renderable::InsetRenderable;
 use crate::render::renderable::Renderable;
+use crate::style::accent_style;
 use crate::style::user_message_style;
 use crate::terminal_hyperlinks::HyperlinkLine;
 use crate::terminal_hyperlinks::mark_buffer_hyperlinks;
@@ -53,18 +60,22 @@ use crate::tui;
 use crate::tui::TuiEvent;
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
+use crossterm::event::KeyEventKind;
 use ratatui::buffer::Buffer;
 use ratatui::buffer::Cell;
 use ratatui::layout::Rect;
+use ratatui::style::Modifier;
 use ratatui::style::Style;
 use ratatui::style::Stylize;
 use ratatui::text::Line;
+use ratatui::text::Span;
 use ratatui::text::Text;
 use ratatui::widgets::Clear;
 use ratatui::widgets::Paragraph;
 use ratatui::widgets::Widget;
 use ratatui::widgets::WidgetRef;
 use ratatui::widgets::Wrap;
+use unicode_width::UnicodeWidthChar;
 
 pub(crate) enum Overlay {
     Transcript(Box<TranscriptOverlay>),
@@ -165,6 +176,8 @@ struct PagerView {
     layout: Option<PagerLayout>,
     /// If set, on next render position this row of the chunk near the upper third.
     pending_anchor_chunk: Option<(usize, usize)>,
+    /// If set, on next render ensure this search-match line is visible.
+    pending_search_line: Option<(usize, usize)>,
 }
 
 #[derive(Debug)]
@@ -193,6 +206,7 @@ impl PagerView {
             last_rendered_height: None,
             layout: None,
             pending_anchor_chunk: None,
+            pending_search_line: None,
         }
     }
 
@@ -254,7 +268,6 @@ impl PagerView {
         self.last_rendered_height = Some(content_height);
         self.resolve_pending_scroll(content_area, content_height);
         self.render_header(area, content_area, buf, content_height);
-
         self.render_content(content_area, buf);
 
         self.render_bottom_bar(area, content_area, buf, content_height);
@@ -407,9 +420,15 @@ impl PagerView {
     }
 
     fn content_area(&self, area: Rect) -> Rect {
+        self.content_area_with_inset(area, /*top_inset*/ 0)
+    }
+
+    fn content_area_with_inset(&self, area: Rect, top_inset: u16) -> Rect {
         let mut area = area;
         area.y = area.y.saturating_add(1);
         area.height = area.height.saturating_sub(2);
+        area.y = area.y.saturating_add(top_inset);
+        area.height = area.height.saturating_sub(top_inset);
         area
     }
 }
@@ -438,10 +457,17 @@ impl PagerView {
     fn resolve_pending_scroll(&mut self, area: Rect, content_height: usize) {
         if let Some((idx, row_offset)) = self.pending_anchor_chunk.take() {
             self.position_chunk_at_upper_third(idx, row_offset, area);
+            self.pending_search_line.take();
+        } else if let Some((chunk_index, line_index)) = self.pending_search_line.take() {
+            self.ensure_line_visible(chunk_index, line_index, area);
         }
         self.scroll_offset = self
             .scroll_offset
             .min(content_height.saturating_sub(area.height as usize));
+    }
+
+    fn scroll_line_into_view(&mut self, chunk_index: usize, line_index: usize) {
+        self.pending_search_line = Some((chunk_index, line_index));
     }
 
     fn clamped_scroll_offset(&mut self, area: Rect) -> usize {
@@ -464,6 +490,21 @@ impl PagerView {
         let row = layout.offsets[idx].saturating_add(row_offset);
         let anchor = (area.height as usize) / 3;
         self.scroll_offset = row.saturating_sub(anchor);
+    }
+
+    fn ensure_line_visible(&mut self, chunk_index: usize, line_index: usize, area: Rect) {
+        if area.height == 0 || chunk_index >= self.renderables.len() {
+            return;
+        }
+        let layout = self.layout(area.width);
+        let line = layout.offsets[chunk_index].saturating_add(line_index);
+        let current_top = self.scroll_offset;
+        let current_bottom = current_top.saturating_add(area.height.saturating_sub(1) as usize);
+        if line < current_top {
+            self.scroll_offset = line;
+        } else if line > current_bottom {
+            self.scroll_offset = line.saturating_sub(area.height.saturating_sub(1) as usize);
+        }
     }
 }
 
@@ -498,18 +539,27 @@ impl Renderable for CachedRenderable {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct RenderableMatch {
+    renderable_index: usize,
+    line_index: usize,
+    start_col: u16,
+    end_col: u16,
+}
+
 struct CellRenderable {
     cell: Arc<dyn HistoryCell>,
-    cell_index: usize,
+    renderable_index: usize,
     style: Style,
     selected_style: Option<Style>,
     highlight_cell: Rc<StdCell<Option<usize>>>,
     render_mode: HistoryRenderMode,
+    active_match: Rc<RefCell<Option<RenderableMatch>>>,
 }
 
 impl Renderable for CellRenderable {
     fn render(&self, area: Rect, buf: &mut Buffer) {
-        let style = if self.highlight_cell.get() == Some(self.cell_index) {
+        let style = if self.highlight_cell.get() == Some(self.renderable_index) {
             self.selected_style.unwrap_or(self.style)
         } else {
             self.style
@@ -517,7 +567,13 @@ impl Renderable for CellRenderable {
         let hyperlink_lines = self
             .cell
             .transcript_hyperlink_lines_for_mode(area.width, self.render_mode);
-        let p = Paragraph::new(Text::from(visible_lines(hyperlink_lines.clone())))
+        let mut lines = visible_lines(hyperlink_lines.clone());
+        if let Some(active_match) = *self.active_match.borrow()
+            && active_match.renderable_index == self.renderable_index
+        {
+            highlight_match_in_lines(&mut lines, active_match);
+        }
+        let p = Paragraph::new(Text::from(lines))
             .style(style)
             .wrap(Wrap { trim: false });
         p.render(area, buf);
@@ -530,13 +586,21 @@ impl Renderable for CellRenderable {
     }
 }
 
-struct HyperlinkLinesRenderable {
+struct TailLinesRenderable {
     lines: Vec<HyperlinkLine>,
+    renderable_index: usize,
+    active_match: Rc<RefCell<Option<RenderableMatch>>>,
 }
 
-impl Renderable for HyperlinkLinesRenderable {
+impl Renderable for TailLinesRenderable {
     fn render(&self, area: Rect, buf: &mut Buffer) {
-        Paragraph::new(Text::from(visible_lines(self.lines.clone())))
+        let mut lines = visible_lines(self.lines.clone());
+        if let Some(active_match) = *self.active_match.borrow()
+            && active_match.renderable_index == self.renderable_index
+        {
+            highlight_match_in_lines(&mut lines, active_match);
+        }
+        Paragraph::new(Text::from(lines))
             .wrap(Wrap { trim: false })
             .render(area, buf);
         mark_buffer_hyperlinks(buf, area, &self.lines, /*scroll_rows*/ 0);
@@ -548,6 +612,39 @@ impl Renderable for HyperlinkLinesRenderable {
             .line_count(width)
             .try_into()
             .unwrap_or(/*default*/ 0)
+    }
+}
+
+#[derive(Default)]
+struct TranscriptSearchState {
+    active: bool,
+    editing: bool,
+    query: String,
+    matches: Vec<SearchMatch>,
+    active_match: Option<usize>,
+    dirty: bool,
+    recompute_at: Option<Instant>,
+}
+
+impl TranscriptSearchState {
+    fn activate(&mut self) {
+        self.active = true;
+        self.editing = true;
+        self.query.clear();
+        self.matches.clear();
+        self.active_match = None;
+        self.dirty = false;
+        self.recompute_at = None;
+    }
+
+    fn deactivate(&mut self) {
+        self.active = false;
+        self.editing = false;
+        self.query.clear();
+        self.matches.clear();
+        self.active_match = None;
+        self.dirty = false;
+        self.recompute_at = None;
     }
 }
 
@@ -567,6 +664,12 @@ pub(crate) struct TranscriptOverlay {
     copy_requested: bool,
     scroll_selected_user_cell: Option<usize>,
     footer_status: Option<FooterStatus>,
+    search: TranscriptSearchState,
+    search_corpus: Option<SearchCorpus>,
+    search_corpus_revision: u64,
+    active_search_match: Rc<RefCell<Option<RenderableMatch>>>,
+    last_content_width: Option<u16>,
+    live_tail_lines: Option<Vec<HyperlinkLine>>,
     /// Cache key for the render-only live tail appended after committed cells.
     live_tail_key: Option<LiveTailKey>,
     async_layout: AsyncTranscriptLayout,
@@ -575,6 +678,7 @@ pub(crate) struct TranscriptOverlay {
 
 const FOOTER_STATUS_TTL: Duration = Duration::from_secs(2);
 const ASYNC_TRANSCRIPT_LAYOUT_CELL_THRESHOLD: usize = 2_000;
+const SEARCH_DEBOUNCE: Duration = Duration::from_millis(150);
 
 #[derive(Clone)]
 struct FooterStatus {
@@ -633,10 +737,12 @@ impl TranscriptOverlay {
         state: TranscriptOverlayState,
     ) -> Self {
         let highlight_cell = Rc::new(StdCell::new(state.highlight_cell));
+        let active_search_match = Rc::new(RefCell::new(None));
         let renderables = Self::render_cells(
             &transcript_cells,
             Rc::clone(&highlight_cell),
             state.render_mode,
+            Rc::clone(&active_search_match),
         );
         let user_prompt_positions = Self::user_prompt_positions(&transcript_cells);
 
@@ -660,6 +766,12 @@ impl TranscriptOverlay {
             copy_requested: false,
             scroll_selected_user_cell: None,
             footer_status: None,
+            search: TranscriptSearchState::default(),
+            search_corpus: None,
+            search_corpus_revision: 0,
+            active_search_match,
+            last_content_width: None,
+            live_tail_lines: None,
             live_tail_key: None,
             async_layout: AsyncTranscriptLayout::new(),
             is_done: false,
@@ -670,6 +782,7 @@ impl TranscriptOverlay {
         cells: &[Arc<dyn HistoryCell>],
         highlight_cell: Rc<StdCell<Option<usize>>>,
         render_mode: HistoryRenderMode,
+        active_match: Rc<RefCell<Option<RenderableMatch>>>,
     ) -> Vec<Box<dyn Renderable>> {
         cells
             .iter()
@@ -679,20 +792,22 @@ impl TranscriptOverlay {
                 let base_renderable = if c.as_any().is::<UserHistoryCell>() {
                     Box::new(CachedRenderable::new(CellRenderable {
                         cell: c.clone(),
-                        cell_index: i,
+                        renderable_index: i,
                         style: user_message_style(),
                         selected_style: Some(user_message_style().reversed()),
                         highlight_cell: Rc::clone(&highlight_cell),
                         render_mode,
+                        active_match: Rc::clone(&active_match),
                     })) as Box<dyn Renderable>
                 } else {
                     Box::new(CachedRenderable::new(CellRenderable {
                         cell: c.clone(),
-                        cell_index: i,
+                        renderable_index: i,
                         style: Style::default(),
                         selected_style: None,
                         highlight_cell: Rc::clone(&highlight_cell),
                         render_mode,
+                        active_match: Rc::clone(&active_match),
                     })) as Box<dyn Renderable>
                 };
                 let mut cell_renderable = base_renderable;
@@ -741,6 +856,7 @@ impl TranscriptOverlay {
             &self.cells,
             Rc::clone(&self.highlight_cell),
             self.render_mode,
+            Rc::clone(&self.active_search_match),
         );
         self.view.invalidate_layout();
         if let Some(tail) = tail_renderable {
@@ -762,6 +878,7 @@ impl TranscriptOverlay {
             };
             self.view.renderables.push(tail);
         }
+        self.invalidate_search_corpus();
         if follow_bottom {
             self.view.scroll_offset = usize::MAX;
         }
@@ -785,6 +902,7 @@ impl TranscriptOverlay {
             self.highlight_cell.set(None);
         }
         self.rebuild_renderables();
+        self.invalidate_search_corpus();
         if follow_bottom {
             self.view.scroll_offset = usize::MAX;
         }
@@ -831,6 +949,7 @@ impl TranscriptOverlay {
                 self.highlight_cell.set(None);
             }
             self.rebuild_renderables();
+            self.invalidate_search_corpus();
         }
         if follow_bottom {
             self.view.scroll_offset = usize::MAX;
@@ -870,18 +989,23 @@ impl TranscriptOverlay {
 
         self.take_live_tail_renderable();
         self.live_tail_key = next_key;
+        self.live_tail_lines = None;
 
         if let Some(key) = next_key {
             let lines = compute_lines(width).unwrap_or_default();
             if !lines.is_empty() {
+                self.live_tail_lines = Some(lines.clone());
                 self.view.renderables.push(Self::live_tail_renderable(
                     lines,
                     !self.cells.is_empty(),
                     key.is_stream_continuation,
+                    self.cells.len(),
+                    Rc::clone(&self.active_search_match),
                 ));
                 self.view.invalidate_layout();
             }
         }
+        self.invalidate_search_corpus();
         if follow_bottom {
             self.view.scroll_offset = usize::MAX;
         }
@@ -1025,12 +1149,25 @@ impl TranscriptOverlay {
         tui.frame_requester().schedule_frame_in(FOOTER_STATUS_TTL);
     }
 
+    pub(crate) fn search_is_active(&self) -> bool {
+        self.search.active
+    }
+
+    pub(crate) fn is_start_search_key(&self, key_event: KeyEvent) -> bool {
+        self.view.keymap.start_search.is_pressed(key_event)
+    }
+
     pub(crate) fn selected_user_cell(&self) -> Option<usize> {
         self.highlight_cell.get().filter(|idx| {
             self.cells
                 .get(*idx)
                 .is_some_and(|cell| cell.is_user_prompt())
         })
+    }
+
+    pub(crate) fn cancel_search_mode(&mut self) {
+        self.search.deactivate();
+        self.active_search_match.borrow_mut().take();
     }
 
     fn toggle_render_mode(&mut self) {
@@ -1040,6 +1177,203 @@ impl TranscriptOverlay {
         };
         self.invalidate_async_layout();
         self.rebuild_renderables();
+        self.invalidate_search_corpus();
+    }
+
+    fn append_search_text(&mut self, text: &str) {
+        self.search.editing = true;
+        self.search.query.push_str(text);
+        self.mark_search_dirty();
+    }
+
+    fn search_backspace(&mut self) {
+        self.search.editing = true;
+        if self.search.query.pop().is_some() {
+            self.mark_search_dirty();
+        }
+    }
+
+    fn activate_search(&mut self) {
+        self.search.activate();
+        self.active_search_match.borrow_mut().take();
+    }
+
+    fn mark_search_dirty(&mut self) {
+        self.search.dirty = true;
+        self.search.active_match = None;
+        self.active_search_match.borrow_mut().take();
+        let debounce = if self.search.query.is_empty() {
+            Duration::ZERO
+        } else {
+            SEARCH_DEBOUNCE
+        };
+        self.search.recompute_at = Some(Instant::now() + debounce);
+    }
+
+    fn invalidate_search_corpus(&mut self) {
+        self.search_corpus = None;
+        self.search_corpus_revision = self.search_corpus_revision.wrapping_add(1);
+        if self.search.active && !self.search.query.is_empty() {
+            self.search.dirty = true;
+            self.search.recompute_at = Some(Instant::now());
+        }
+    }
+
+    fn update_active_search_match(&mut self) {
+        let active = self
+            .search
+            .active_match
+            .and_then(|idx| self.search.matches.get(idx))
+            .map(|search_match| RenderableMatch {
+                renderable_index: search_match.renderable_index,
+                line_index: search_match.line_index,
+                start_col: search_match.start_col,
+                end_col: search_match.end_col,
+            });
+        *self.active_search_match.borrow_mut() = active;
+    }
+
+    fn recompute_search_matches(&mut self, width: u16) {
+        self.last_content_width = Some(width);
+        self.search.dirty = false;
+        self.search.recompute_at = None;
+        self.search.matches.clear();
+        self.search.active_match = None;
+        self.active_search_match.borrow_mut().take();
+        if !self.search.active || self.search.query.is_empty() || width == 0 {
+            return;
+        }
+
+        let query = self.search.query.to_lowercase();
+        self.ensure_search_corpus(width);
+        self.search.matches = self
+            .search_corpus
+            .as_ref()
+            .map_or_else(Vec::new, |corpus| corpus.find_matches(&query));
+
+        if !self.search.matches.is_empty() {
+            self.search.active_match = Some(0);
+            self.update_active_search_match();
+            self.scroll_to_active_match();
+        }
+    }
+
+    fn scroll_to_active_match(&mut self) {
+        let Some(active_idx) = self.search.active_match else {
+            return;
+        };
+        let Some(active_match) = self.search.matches.get(active_idx) else {
+            return;
+        };
+        self.view.scroll_line_into_view(
+            active_match.renderable_index,
+            active_match.scroll_line_index,
+        );
+    }
+
+    fn select_next_match(&mut self) {
+        self.search.editing = false;
+        if self.search.matches.is_empty() {
+            return;
+        }
+        let next = self
+            .search
+            .active_match
+            .map(|idx| (idx + 1) % self.search.matches.len())
+            .unwrap_or(0);
+        self.search.active_match = Some(next);
+        self.update_active_search_match();
+        self.scroll_to_active_match();
+    }
+
+    fn select_previous_match(&mut self) {
+        self.search.editing = false;
+        if self.search.matches.is_empty() {
+            return;
+        }
+        let prev = self
+            .search
+            .active_match
+            .map(|idx| {
+                if idx == 0 {
+                    self.search.matches.len().saturating_sub(1)
+                } else {
+                    idx.saturating_sub(1)
+                }
+            })
+            .unwrap_or_else(|| self.search.matches.len().saturating_sub(1));
+        self.search.active_match = Some(prev);
+        self.update_active_search_match();
+        self.scroll_to_active_match();
+    }
+
+    fn ensure_search_corpus(&mut self, width: u16) {
+        let key = SearchCorpusKey {
+            width,
+            render_mode: self.render_mode,
+            revision: self.search_corpus_revision,
+        };
+        if self
+            .search_corpus
+            .as_ref()
+            .is_some_and(|corpus| corpus.matches_key(key))
+        {
+            return;
+        }
+        let live_tail_has_top_padding = self
+            .live_tail_key
+            .is_some_and(|key| !key.is_stream_continuation && !self.cells.is_empty());
+        let live_tail_lines = self.live_tail_lines.clone().map(visible_lines);
+        self.search_corpus = Some(SearchCorpus::new(
+            key,
+            transcript_search_lines(
+                &self.cells,
+                live_tail_lines.as_deref(),
+                self.render_mode,
+                width,
+                rendered_line_height,
+                live_tail_has_top_padding,
+            ),
+        ));
+    }
+
+    fn flush_pending_search(&mut self) {
+        if self.search.dirty
+            && let Some(width) = self.last_content_width
+        {
+            self.recompute_search_matches(width);
+        }
+    }
+
+    fn next_search_recompute_delay(&self) -> Duration {
+        self.search
+            .recompute_at
+            .and_then(|recompute_at| recompute_at.checked_duration_since(Instant::now()))
+            .unwrap_or(crate::tui::TARGET_FRAME_INTERVAL)
+    }
+
+    fn schedule_search_frames(&self, tui: &tui::Tui) {
+        tui.frame_requester()
+            .schedule_frame_in(crate::tui::TARGET_FRAME_INTERVAL);
+        if self.search.dirty {
+            tui.frame_requester()
+                .schedule_frame_in(self.next_search_recompute_delay());
+        }
+    }
+
+    fn navigate_search_prompt(&mut self, direction: PromptSelectionDirection) {
+        if self.highlight_cell.get().is_none() {
+            let anchor = self
+                .search
+                .active_match
+                .and_then(|idx| self.search.matches.get(idx))
+                .and_then(|search_match| search_match.owning_user_prompt_cell);
+            let Some(anchor) = anchor else {
+                return;
+            };
+            self.set_highlight_cell(Some(anchor));
+        }
+        self.move_prompt_selection(direction);
     }
 
     fn move_prompt_selection(&mut self, direction: PromptSelectionDirection) {
@@ -1122,7 +1456,8 @@ impl TranscriptOverlay {
             tui.terminal.viewport_area.width,
             top_h,
         );
-        let content_area = self.view.content_area(top);
+        let search_row_height = u16::from(self.search.active);
+        let content_area = self.view.content_area_with_inset(top, search_row_height);
         if self.is_waiting_for_async_layout(content_area.width) {
             return Ok(());
         }
@@ -1191,6 +1526,7 @@ impl TranscriptOverlay {
             &self.cells,
             Rc::clone(&self.highlight_cell),
             self.render_mode,
+            Rc::clone(&self.active_search_match),
         );
         if let Some(tail) = tail_renderable {
             self.view.renderables.push(tail);
@@ -1216,9 +1552,15 @@ impl TranscriptOverlay {
         lines: Vec<HyperlinkLine>,
         has_prior_cells: bool,
         is_stream_continuation: bool,
+        renderable_index: usize,
+        active_match: Rc<RefCell<Option<RenderableMatch>>>,
     ) -> Box<dyn Renderable> {
         let mut renderable: Box<dyn Renderable> =
-            Box::new(CachedRenderable::new(HyperlinkLinesRenderable { lines }));
+            Box::new(CachedRenderable::new(TailLinesRenderable {
+                lines,
+                renderable_index,
+                active_match,
+            }));
         if has_prior_cells && !is_stream_continuation {
             renderable = Box::new(InsetRenderable::new(
                 renderable,
@@ -1255,6 +1597,32 @@ impl TranscriptOverlay {
             return self.clear_footer_status();
         }
         false
+    }
+
+    fn search_status_text(&self) -> String {
+        if self.search.dirty {
+            return "searching…".to_string();
+        }
+        let current = self.search.active_match.map(|idx| idx + 1).unwrap_or(0);
+        format!("{current}/{}", self.search.matches.len())
+    }
+
+    fn search_row(&self, area: Rect, buf: &mut Buffer) {
+        let label = format!("Search: {}", self.search.query);
+        Line::from(label).render_ref(area, buf);
+        let status = self.search_status_text();
+        let status_width = u16::try_from(status.chars().count()).unwrap_or(u16::MAX);
+        if status_width < area.width {
+            Line::from(status).dim().render_ref(
+                Rect::new(
+                    area.right().saturating_sub(status_width),
+                    area.y,
+                    status_width,
+                    1,
+                ),
+                buf,
+            );
+        }
     }
 
     fn render_hints(&self, area: Rect, buf: &mut Buffer) {
@@ -1302,64 +1670,103 @@ impl TranscriptOverlay {
         );
 
         let mut action_hints = Vec::new();
-        action_hints.push(FooterHint::new(
-            key_label(&first_or_empty(&self.view.keymap.close)),
-            "quit",
-            "quit",
-            /*priority*/ 0,
-        ));
-        if !self.copy_keymap.is_empty() {
+        if self.search.active {
             action_hints.push(FooterHint::new(
-                key_label(&first_or_empty(&self.copy_keymap)),
-                "copy",
-                "copy",
+                key_label(&first_or_empty(&self.view.keymap.close_transcript)),
+                "quit",
+                "quit",
+                /*priority*/ 0,
+            ));
+            action_hints.push(FooterHint::new(
+                key_label(&[key_hint::plain(KeyCode::Esc)]),
+                "exit search",
+                "exit",
+                /*priority*/ 1,
+            ));
+            action_hints.push(FooterHint::new(
+                key_label(&first_or_empty(&self.view.keymap.next_search_match)),
+                "next hit",
+                "next",
+                /*priority*/ 2,
+            ));
+            action_hints.push(FooterHint::new(
+                key_label(&first_or_empty(&self.view.keymap.previous_search_match)),
+                "prev hit",
+                "prev",
                 /*priority*/ 3,
             ));
-        }
-        if !self.toggle_raw_output_keymap.is_empty() {
-            let mode_label = match self.render_mode {
-                HistoryRenderMode::Rich => "raw",
-                HistoryRenderMode::Raw => "rich",
-            };
             action_hints.push(FooterHint::new(
-                key_label(&first_or_empty(&self.toggle_raw_output_keymap)),
-                mode_label,
-                mode_label,
+                key_label(&first_or_empty(&self.view.keymap.start_search)),
+                "restart",
+                "restart",
                 /*priority*/ 4,
             ));
-        }
-        if self.highlight_cell.get().is_some() {
-            let previous_edit_keys = std::iter::once(key_hint::plain(KeyCode::Esc))
-                .chain(first_or_empty(&self.view.keymap.previous_user_prompt))
-                .collect::<Vec<_>>();
-            action_hints.push(FooterHint::new(
-                key_label(&previous_edit_keys),
-                "edit prev",
-                "prev",
-                /*priority*/ 8,
-            ));
-            action_hints.push(FooterHint::new(
-                key_label(&first_or_empty(&self.view.keymap.next_user_prompt)),
-                "edit next",
-                "next",
-                /*priority*/ 9,
-            ));
-            action_hints.push(FooterHint::new(
-                key_label(&[key_hint::plain(KeyCode::Enter)]),
-                "edit message",
-                "edit",
-                /*priority*/ 10,
-            ));
         } else {
-            let previous_edit_keys = std::iter::once(key_hint::plain(KeyCode::Esc))
-                .chain(first_or_empty(&self.view.keymap.previous_user_prompt))
-                .collect::<Vec<_>>();
             action_hints.push(FooterHint::new(
-                key_label(&previous_edit_keys),
-                "edit prev",
-                "prev",
-                /*priority*/ 8,
+                key_label(&first_or_empty(&self.view.keymap.close)),
+                "quit",
+                "quit",
+                /*priority*/ 0,
             ));
+            if !self.copy_keymap.is_empty() {
+                action_hints.push(FooterHint::new(
+                    key_label(&first_or_empty(&self.copy_keymap)),
+                    "copy",
+                    "copy",
+                    /*priority*/ 3,
+                ));
+            }
+            if !self.toggle_raw_output_keymap.is_empty() {
+                let mode_label = match self.render_mode {
+                    HistoryRenderMode::Rich => "raw",
+                    HistoryRenderMode::Raw => "rich",
+                };
+                action_hints.push(FooterHint::new(
+                    key_label(&first_or_empty(&self.toggle_raw_output_keymap)),
+                    mode_label,
+                    mode_label,
+                    /*priority*/ 4,
+                ));
+            }
+            if self.highlight_cell.get().is_some() {
+                let previous_edit_keys = std::iter::once(key_hint::plain(KeyCode::Esc))
+                    .chain(first_or_empty(&self.view.keymap.previous_user_prompt))
+                    .collect::<Vec<_>>();
+                action_hints.push(FooterHint::new(
+                    key_label(&previous_edit_keys),
+                    "edit prev",
+                    "prev",
+                    /*priority*/ 8,
+                ));
+                action_hints.push(FooterHint::new(
+                    key_label(&first_or_empty(&self.view.keymap.next_user_prompt)),
+                    "edit next",
+                    "next",
+                    /*priority*/ 9,
+                ));
+                action_hints.push(FooterHint::new(
+                    key_label(&[key_hint::plain(KeyCode::Enter)]),
+                    "edit message",
+                    "edit",
+                    /*priority*/ 10,
+                ));
+            } else {
+                let previous_edit_keys = std::iter::once(key_hint::plain(KeyCode::Esc))
+                    .chain(first_or_empty(&self.view.keymap.previous_user_prompt))
+                    .collect::<Vec<_>>();
+                action_hints.push(FooterHint::new(
+                    key_label(&previous_edit_keys),
+                    "edit prev",
+                    "prev",
+                    /*priority*/ 8,
+                ));
+                action_hints.push(FooterHint::new(
+                    key_label(&first_or_empty(&self.view.keymap.start_search)),
+                    "search",
+                    "search",
+                    /*priority*/ 11,
+                ));
+            }
         }
         footer_hint_line_for_row(&action_hints, area.width).render_ref(line2, buf);
     }
@@ -1370,17 +1777,44 @@ impl TranscriptOverlay {
         let top = Rect::new(area.x, area.y, area.width, top_h);
         let bottom = Rect::new(area.x, area.y + top_h, area.width, 3);
         self.view.title = self.header_title();
-        let content_area = self.view.content_area(top);
+        Clear.render(top, buf);
+        let search_row_height = u16::from(self.search.active);
+        let content_area = self.view.content_area_with_inset(top, search_row_height);
         self.install_measured_layout_if_ready(content_area.width);
         if self.is_waiting_for_async_layout(content_area.width) {
             self.render_loading(top, bottom, buf);
             return;
         }
-        let total_len = self.view.content_height(content_area.width);
-        self.view.resolve_pending_scroll(content_area, total_len);
+        self.view.update_last_content_height(content_area.height);
+        let width_changed = self.last_content_width != Some(content_area.width);
+        self.last_content_width = Some(content_area.width);
+        let now = Instant::now();
+        let search_recompute_due = self
+            .search
+            .recompute_at
+            .is_some_and(|recompute_at| recompute_at <= now);
+        if width_changed {
+            self.search_corpus = None;
+            if self.search.active && !self.search.query.is_empty() {
+                self.recompute_search_matches(content_area.width);
+            }
+        } else if self.search.dirty && search_recompute_due {
+            self.recompute_search_matches(content_area.width);
+        }
+        if self.search.active {
+            self.search_row(Rect::new(top.x, top.y.saturating_add(1), top.width, 1), buf);
+        }
+        let content_height = self.view.content_height(content_area.width);
+        self.view.last_rendered_height = Some(content_height);
+        self.view
+            .resolve_pending_scroll(content_area, content_height);
         self.view.footer_separator_label =
-            self.footer_progress_label(content_area.height, total_len, top.width);
-        self.view.render(top, buf);
+            self.footer_progress_label(content_area.height, content_height, top.width);
+        self.view
+            .render_header(top, content_area, buf, content_height);
+        self.view.render_content(content_area, buf);
+        self.view
+            .render_bottom_bar(top, content_area, buf, content_height);
         self.render_hints(bottom, buf);
     }
 
@@ -1409,38 +1843,101 @@ impl TranscriptOverlay {
     pub(crate) fn handle_event(&mut self, tui: &mut tui::Tui, event: TuiEvent) -> Result<()> {
         match event {
             TuiEvent::Key(key_event) => {
+                if matches!(key_event.kind, KeyEventKind::Release) {
+                    return Ok(());
+                }
                 self.clear_footer_status();
-                match key_event {
-                    e if self.view.keymap.close.is_pressed(e)
-                        || self.view.keymap.close_transcript.is_pressed(e) =>
+                if self.view.keymap.close_transcript.is_pressed(key_event) {
+                    self.is_done = true;
+                    return Ok(());
+                }
+                if self.search.active {
+                    if self.view.keymap.close.is_pressed(key_event)
+                        && !is_plain_text_key_event(key_event)
                     {
                         self.is_done = true;
-                        Ok(())
+                        return Ok(());
                     }
-                    e if self.view.keymap.previous_user_prompt.is_pressed(e) => {
-                        self.move_prompt_selection(PromptSelectionDirection::Previous);
-                        tui.frame_requester()
-                            .schedule_frame_in(crate::tui::TARGET_FRAME_INTERVAL);
-                        Ok(())
+                    let next_match_pressed =
+                        self.view.keymap.next_search_match.is_pressed(key_event);
+                    let previous_match_pressed =
+                        self.view.keymap.previous_search_match.is_pressed(key_event);
+                    if matches!(key_event.code, KeyCode::Esc) {
+                        self.cancel_search_mode();
+                    } else if matches!(key_event.code, KeyCode::Backspace) {
+                        self.search_backspace();
+                    } else if self.view.keymap.previous_user_prompt.is_pressed(key_event) {
+                        self.navigate_search_prompt(PromptSelectionDirection::Previous);
+                    } else if self.view.keymap.next_user_prompt.is_pressed(key_event) {
+                        self.navigate_search_prompt(PromptSelectionDirection::Next);
+                    } else if next_match_pressed
+                        && (!self.search.editing || matches!(key_event.code, KeyCode::Enter))
+                    {
+                        self.flush_pending_search();
+                        self.select_next_match();
+                    } else if previous_match_pressed && !self.search.editing {
+                        self.flush_pending_search();
+                        self.select_previous_match();
+                    } else if is_plain_text_key_event(key_event)
+                        && (self.search.editing || (!next_match_pressed && !previous_match_pressed))
+                    {
+                        if let KeyCode::Char(ch) = key_event.code {
+                            let mut text = String::new();
+                            text.push(ch);
+                            self.append_search_text(&text);
+                        }
+                    } else if self.view.keymap.start_search.is_pressed(key_event) {
+                        self.activate_search();
+                    } else {
+                        return self.handle_viewport_key_event(tui, key_event);
                     }
-                    e if self.view.keymap.next_user_prompt.is_pressed(e) => {
-                        self.move_prompt_selection(PromptSelectionDirection::Next);
-                        tui.frame_requester()
-                            .schedule_frame_in(crate::tui::TARGET_FRAME_INTERVAL);
-                        Ok(())
+                    self.schedule_search_frames(tui);
+                    Ok(())
+                } else {
+                    match key_event {
+                        e if self.view.keymap.close.is_pressed(e) => {
+                            self.is_done = true;
+                            Ok(())
+                        }
+                        e if self.view.keymap.start_search.is_pressed(e) => {
+                            self.activate_search();
+                            tui.frame_requester()
+                                .schedule_frame_in(crate::tui::TARGET_FRAME_INTERVAL);
+                            Ok(())
+                        }
+                        e if self.view.keymap.previous_user_prompt.is_pressed(e) => {
+                            self.move_prompt_selection(PromptSelectionDirection::Previous);
+                            tui.frame_requester()
+                                .schedule_frame_in(crate::tui::TARGET_FRAME_INTERVAL);
+                            Ok(())
+                        }
+                        e if self.view.keymap.next_user_prompt.is_pressed(e) => {
+                            self.move_prompt_selection(PromptSelectionDirection::Next);
+                            tui.frame_requester()
+                                .schedule_frame_in(crate::tui::TARGET_FRAME_INTERVAL);
+                            Ok(())
+                        }
+                        e if self.toggle_raw_output_keymap.is_pressed(e) => {
+                            self.toggle_render_mode();
+                            tui.frame_requester()
+                                .schedule_frame_in(crate::tui::TARGET_FRAME_INTERVAL);
+                            Ok(())
+                        }
+                        e if self.copy_keymap.is_pressed(e) => {
+                            self.copy_requested = true;
+                            Ok(())
+                        }
+                        other => self.handle_viewport_key_event(tui, other),
                     }
-                    e if self.toggle_raw_output_keymap.is_pressed(e) => {
-                        self.toggle_render_mode();
-                        tui.frame_requester()
-                            .schedule_frame_in(crate::tui::TARGET_FRAME_INTERVAL);
-                        Ok(())
-                    }
-                    e if self.copy_keymap.is_pressed(e) => {
-                        self.copy_requested = true;
-                        Ok(())
-                    }
-                    other => self.handle_viewport_key_event(tui, other),
                 }
+            }
+            TuiEvent::Paste(pasted) if self.search.active => {
+                let normalized = normalize_search_paste(&pasted);
+                if !normalized.is_empty() {
+                    self.append_search_text(&normalized);
+                    self.schedule_search_frames(tui);
+                }
+                Ok(())
             }
             TuiEvent::Draw | TuiEvent::Resize => {
                 tui.draw(u16::MAX, |frame| {
@@ -1598,6 +2095,46 @@ fn render_offset_content(
     copy_height
 }
 
+fn normalize_search_paste(input: &str) -> String {
+    input.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn highlight_match_in_lines(lines: &mut [Line<'static>], active_match: RenderableMatch) {
+    if active_match.end_col <= active_match.start_col {
+        return;
+    }
+    let Some(line) = lines.get_mut(active_match.line_index) else {
+        return;
+    };
+
+    let mut col = 0u16;
+    let mut spans = Vec::new();
+    for span in &line.spans {
+        for ch in span.content.chars() {
+            let char_width = u16::try_from(ch.width().unwrap_or(0)).unwrap_or(0);
+            let next_col = col.saturating_add(char_width);
+            let is_match = next_col > active_match.start_col && col < active_match.end_col;
+            let style = if is_match {
+                accent_style().add_modifier(Modifier::REVERSED)
+            } else {
+                span.style
+            };
+            spans.push(Span::styled(ch.to_string(), style));
+            col = next_col;
+        }
+    }
+
+    let mut highlighted = line.clone();
+    highlighted.spans = spans;
+    *line = highlighted;
+}
+
+fn rendered_line_height(line: &Line<'_>, width: u16) -> usize {
+    Paragraph::new(Text::from(vec![line.clone()]))
+        .wrap(Wrap { trim: false })
+        .line_count(width)
+}
+
 fn session_start_index(cells: &[Arc<dyn HistoryCell>]) -> usize {
     let session_start_type = TypeId::of::<SessionInfoCell>();
     let type_of = |cell: &Arc<dyn HistoryCell>| cell.as_any().type_id();
@@ -1626,6 +2163,8 @@ mod tests {
     use std::io::Write;
     use std::path::PathBuf;
     use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
     use std::time::Duration;
     use std::time::Instant;
     use tempfile::TempDir;
@@ -1650,6 +2189,12 @@ mod tests {
         lines: Vec<Line<'static>>,
     }
 
+    #[derive(Debug)]
+    struct CountingTestCell {
+        lines: Vec<Line<'static>>,
+        transcript_render_count: Arc<AtomicUsize>,
+    }
+
     impl crate::history_cell::HistoryCell for TestCell {
         fn display_lines(&self, _width: u16) -> Vec<Line<'static>> {
             self.lines.clone()
@@ -1660,6 +2205,21 @@ mod tests {
         }
 
         fn transcript_lines(&self, _width: u16) -> Vec<Line<'static>> {
+            self.lines.clone()
+        }
+    }
+
+    impl crate::history_cell::HistoryCell for CountingTestCell {
+        fn display_lines(&self, _width: u16) -> Vec<Line<'static>> {
+            self.lines.clone()
+        }
+
+        fn raw_lines(&self) -> Vec<Line<'static>> {
+            self.lines.clone()
+        }
+
+        fn transcript_lines(&self, _width: u16) -> Vec<Line<'static>> {
+            self.transcript_render_count.fetch_add(1, Ordering::SeqCst);
             self.lines.clone()
         }
     }
@@ -1735,6 +2295,23 @@ mod tests {
             heights: vec![height; cell_count],
             total_height: cell_count.saturating_mul(height),
         }
+    }
+
+    fn synthetic_search_transcript(prompt_count: usize) -> Vec<Arc<dyn HistoryCell>> {
+        let mut cells = Vec::with_capacity(prompt_count.saturating_mul(2));
+        for i in 0..prompt_count {
+            cells.push(user_cell(&format!("prompt {i} main branch")));
+            cells.push(Arc::new(AgentMessageCell::new(
+                vec![
+                    Line::from(format!("assistant response {i} main branch")),
+                    Line::from(
+                        "additional main detail to make wrapping and height measurement realistic",
+                    ),
+                ],
+                /*is_first_line*/ true,
+            )) as Arc<dyn HistoryCell>);
+        }
+        cells
     }
 
     fn session_info_cell(cwd: &str) -> Arc<dyn HistoryCell> {
@@ -1923,6 +2500,55 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "local performance probe for transcript search"]
+    fn transcript_search_perf() {
+        const PROMPTS: usize = 1_500;
+        const WIDTH: u16 = 120;
+        let mut output = std::io::stdout();
+        let mut overlay = transcript_overlay(synthetic_search_transcript(PROMPTS));
+        overlay.activate_search();
+        overlay.last_content_width = Some(WIDTH);
+
+        let corpus_start = Instant::now();
+        overlay.ensure_search_corpus(WIDTH);
+        let corpus_elapsed = corpus_start.elapsed();
+
+        overlay.append_search_text("m");
+        let first_query_start = Instant::now();
+        overlay.flush_pending_search();
+        let first_query_elapsed = first_query_start.elapsed();
+
+        overlay.append_search_text("ain");
+        let refine_start = Instant::now();
+        overlay.flush_pending_search();
+        let refine_elapsed = refine_start.elapsed();
+
+        overlay.search_backspace();
+        let backspace_start = Instant::now();
+        overlay.flush_pending_search();
+        let backspace_elapsed = backspace_start.elapsed();
+
+        let navigation_start = Instant::now();
+        for _ in 0..300 {
+            overlay.select_next_match();
+        }
+        let navigation_elapsed = navigation_start.elapsed();
+
+        writeln!(
+            output,
+            "transcript_search_perf prompts={PROMPTS} corpus_ms={:.3} first_query_ms={:.3} refine_ms={:.3} backspace_ms={:.3} navigation_ms={:.3} navigation_avg_us={:.3} matches={}",
+            corpus_elapsed.as_secs_f64() * 1_000.0,
+            first_query_elapsed.as_secs_f64() * 1_000.0,
+            refine_elapsed.as_secs_f64() * 1_000.0,
+            backspace_elapsed.as_secs_f64() * 1_000.0,
+            navigation_elapsed.as_secs_f64() * 1_000.0,
+            navigation_elapsed.as_secs_f64() * 1_000_000.0 / 300.0,
+            overlay.search.matches.len(),
+        )
+        .expect("write perf output");
+    }
+
+    #[test]
     fn transcript_overlay_renders_live_tail() {
         let mut overlay = transcript_overlay(vec![Arc::new(TestCell {
             lines: vec![Line::from("alpha")],
@@ -1972,6 +2598,244 @@ mod tests {
                 .symbol()
                 .contains(&format!("\x1b]8;;{destination}\x07"))
         }));
+    }
+
+    #[test]
+    fn transcript_overlay_search_matches_all_text_case_insensitively() {
+        let mut overlay = transcript_overlay(vec![
+            user_cell("Prompt with NeedLe"),
+            Arc::new(AgentMessageCell::new(
+                vec![Line::from("assistant needle")],
+                /*is_first_line*/ true,
+            )),
+        ]);
+
+        overlay.activate_search();
+        overlay.append_search_text("needle");
+        overlay.recompute_search_matches(/*width*/ 80);
+
+        assert_eq!(overlay.search.matches.len(), 2);
+        assert_eq!(overlay.search.active_match, Some(0));
+    }
+
+    #[test]
+    fn transcript_overlay_search_reuses_corpus_for_query_edits() {
+        let transcript_render_count = Arc::new(AtomicUsize::new(0));
+        let mut overlay = transcript_overlay(vec![Arc::new(CountingTestCell {
+            lines: vec![Line::from("main branch")],
+            transcript_render_count: Arc::clone(&transcript_render_count),
+        })]);
+
+        overlay.activate_search();
+        overlay.append_search_text("m");
+        overlay.recompute_search_matches(/*width*/ 80);
+        overlay.append_search_text("ain");
+        overlay.recompute_search_matches(/*width*/ 80);
+
+        assert_eq!(transcript_render_count.load(Ordering::SeqCst), 1);
+        assert_eq!(overlay.search.matches.len(), 1);
+    }
+
+    #[test]
+    fn transcript_overlay_search_rebuilds_corpus_after_width_change() {
+        let transcript_render_count = Arc::new(AtomicUsize::new(0));
+        let mut overlay = transcript_overlay(vec![Arc::new(CountingTestCell {
+            lines: vec![Line::from("main branch")],
+            transcript_render_count: Arc::clone(&transcript_render_count),
+        })]);
+
+        overlay.activate_search();
+        overlay.append_search_text("main");
+        overlay.recompute_search_matches(/*width*/ 80);
+        overlay.recompute_search_matches(/*width*/ 40);
+
+        assert_eq!(transcript_render_count.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn transcript_overlay_search_debounces_query_recompute() {
+        let mut overlay = transcript_overlay(vec![user_cell("main branch")]);
+        let area = Rect::new(0, 0, 40, 10);
+        let mut buf = Buffer::empty(area);
+        overlay.render(area, &mut buf);
+        overlay.activate_search();
+        overlay.append_search_text("main");
+
+        overlay.render(area, &mut buf);
+        assert!(buffer_to_text(&buf, area).contains("searching…"));
+        assert!(overlay.search.matches.is_empty());
+
+        overlay.search.recompute_at = Some(Instant::now());
+        overlay.render(area, &mut buf);
+
+        assert_eq!(overlay.search.matches.len(), 1);
+        assert!(!buffer_to_text(&buf, area).contains("searching…"));
+    }
+
+    #[test]
+    fn transcript_overlay_search_prompt_navigation_uses_match_owner() {
+        let mut overlay = transcript_overlay(vec![
+            user_cell("first prompt"),
+            Arc::new(AgentMessageCell::new(
+                vec![Line::from("assistant one")],
+                /*is_first_line*/ true,
+            )),
+            user_cell("second prompt"),
+            Arc::new(AgentMessageCell::new(
+                vec![Line::from("assistant needle")],
+                /*is_first_line*/ true,
+            )),
+        ]);
+
+        overlay.activate_search();
+        overlay.append_search_text("needle");
+        overlay.recompute_search_matches(/*width*/ 80);
+        overlay.navigate_search_prompt(PromptSelectionDirection::Previous);
+
+        assert_eq!(overlay.selected_user_cell(), Some(0));
+    }
+
+    #[test]
+    fn transcript_overlay_search_highlights_active_match_and_renders_search_row() {
+        let mut overlay = transcript_overlay(vec![
+            user_cell("first prompt"),
+            Arc::new(AgentMessageCell::new(
+                vec![Line::from("assistant needle here")],
+                /*is_first_line*/ true,
+            )),
+        ]);
+        overlay.activate_search();
+        overlay.append_search_text("needle");
+        overlay.recompute_search_matches(/*width*/ 60);
+
+        let area = Rect::new(0, 0, 60, 10);
+        let mut buf = Buffer::empty(area);
+        overlay.render(area, &mut buf);
+        let rendered = buffer_to_text(&buf, area);
+
+        assert!(rendered.contains("Search: needle"));
+        assert!(
+            (area.y..area.bottom())
+                .flat_map(|y| (area.x..area.right()).map(move |x| (x, y)))
+                .any(|(x, y)| {
+                    buf[(x, y)].symbol() == "n"
+                        && buf[(x, y)]
+                            .style()
+                            .add_modifier
+                            .contains(Modifier::REVERSED)
+                }),
+            "expected a reversed search match cell"
+        );
+    }
+
+    #[test]
+    fn transcript_overlay_search_highlights_wrapped_later_match_text() {
+        let mut overlay = transcript_overlay(vec![user_cell(
+            "main first hit with enough padding words to push the second main hit onto a wrapped line",
+        )]);
+        overlay.activate_search();
+        overlay.append_search_text("main");
+        overlay.recompute_search_matches(/*width*/ 32);
+        overlay.select_next_match();
+
+        let area = Rect::new(0, 0, 32, 10);
+        let mut buf = Buffer::empty(area);
+        overlay.render(area, &mut buf);
+
+        let highlighted = (area.y..area.bottom())
+            .flat_map(|y| (area.x..area.right()).map(move |x| (x, y)))
+            .filter_map(|(x, y)| {
+                let cell = &buf[(x, y)];
+                cell.style()
+                    .add_modifier
+                    .contains(Modifier::REVERSED)
+                    .then(|| cell.symbol().to_string())
+            })
+            .collect::<String>();
+
+        assert_eq!(highlighted, "main");
+    }
+
+    #[test]
+    fn transcript_overlay_search_highlights_match_after_viewport_wrapping() {
+        let mut overlay = transcript_overlay(vec![Arc::new(TestCell {
+            lines: vec![Line::from(format!(
+                "main first hit {}main second hit",
+                "padding ".repeat(16)
+            ))],
+        })]);
+        overlay.activate_search();
+        overlay.append_search_text("main");
+        overlay.recompute_search_matches(/*width*/ 24);
+        overlay.select_next_match();
+
+        let area = Rect::new(0, 0, 24, 8);
+        let mut buf = Buffer::empty(area);
+        overlay.render(area, &mut buf);
+
+        let highlighted = (area.y..area.bottom())
+            .flat_map(|y| (area.x..area.right()).map(move |x| (x, y)))
+            .filter_map(|(x, y)| {
+                let cell = &buf[(x, y)];
+                cell.style()
+                    .add_modifier
+                    .contains(Modifier::REVERSED)
+                    .then(|| cell.symbol().to_string())
+            })
+            .collect::<String>();
+
+        assert_eq!(highlighted, "main");
+    }
+
+    #[test]
+    fn transcript_overlay_search_scrolls_initial_match_into_view() {
+        let mut overlay = transcript_overlay(vec![
+            user_cell("main first hit"),
+            Arc::new(TestCell {
+                lines: (0..24)
+                    .map(|line| Line::from(format!("tail line {line}")))
+                    .collect(),
+            }),
+        ]);
+        overlay.activate_search();
+        overlay.append_search_text("main");
+        overlay.recompute_search_matches(/*width*/ 40);
+
+        let area = Rect::new(0, 0, 40, 10);
+        let mut buf = Buffer::empty(area);
+        overlay.render(area, &mut buf);
+
+        let highlighted = (area.y..area.bottom())
+            .flat_map(|y| (area.x..area.right()).map(move |x| (x, y)))
+            .filter_map(|(x, y)| {
+                let cell = &buf[(x, y)];
+                cell.style()
+                    .add_modifier
+                    .contains(Modifier::REVERSED)
+                    .then(|| cell.symbol().to_string())
+            })
+            .collect::<String>();
+
+        assert_eq!(highlighted, "main");
+    }
+
+    #[test]
+    fn transcript_overlay_search_snapshot() {
+        let mut overlay = transcript_overlay(vec![
+            user_cell("find this prompt"),
+            Arc::new(AgentMessageCell::new(
+                vec![Line::from("assistant needle result")],
+                /*is_first_line*/ true,
+            )),
+        ]);
+        overlay.activate_search();
+        overlay.append_search_text("needle");
+        overlay.recompute_search_matches(/*width*/ 50);
+
+        let mut term = RatatuiTerminal::new(TestBackend::new(50, 10)).expect("term");
+        term.draw(|f| overlay.render(f.area(), f.buffer_mut()))
+            .expect("draw");
+        assert_snapshot!(term.backend());
     }
 
     #[test]
