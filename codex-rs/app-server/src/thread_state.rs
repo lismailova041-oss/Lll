@@ -6,6 +6,7 @@ use codex_app_server_protocol::ThreadHistoryBuilder;
 use codex_app_server_protocol::ThreadSettings;
 use codex_app_server_protocol::Turn;
 use codex_app_server_protocol::TurnError;
+use codex_app_server_protocol::TurnStatus;
 use codex_core::CodexThread;
 use codex_core::ThreadConfigSnapshot;
 use codex_file_watcher::WatchRegistration;
@@ -76,6 +77,7 @@ pub(crate) struct ThreadState {
     pub(crate) pending_rollbacks: Option<ConnectionRequestId>,
     pub(crate) turn_summary: TurnSummary,
     pub(crate) last_terminal_turn_id: Option<String>,
+    pub(crate) last_terminal_turn: Option<Turn>,
     pub(crate) cancel_tx: Option<oneshot::Sender<()>>,
     pub(crate) experimental_raw_events: bool,
     pub(crate) listener_generation: u64,
@@ -119,6 +121,8 @@ impl ThreadState {
         }
         self.listener_command_tx = None;
         self.current_turn_history.reset();
+        self.last_terminal_turn_id = None;
+        self.last_terminal_turn = None;
         self.listener_thread = None;
         self.watch_registration = WatchRegistration::default();
     }
@@ -134,19 +138,54 @@ impl ThreadState {
     }
 
     pub(crate) fn active_turn_snapshot(&self) -> Option<Turn> {
-        self.current_turn_history.active_turn_snapshot()
+        self.current_turn_history
+            .active_turn_snapshot()
+            .map(|mut turn| {
+                Self::overlay_last_error(&mut turn, self.turn_summary.last_error.clone());
+                turn
+            })
+    }
+
+    pub(crate) fn last_terminal_turn_snapshot(&self) -> Option<Turn> {
+        self.last_terminal_turn.clone()
+    }
+
+    pub(crate) fn live_turn_snapshots(&self) -> Vec<Turn> {
+        let mut turns = Vec::new();
+        if let Some(turn) = self.last_terminal_turn_snapshot() {
+            turns.push(turn);
+        }
+        if let Some(turn) = self.active_turn_snapshot() {
+            turns.retain(|existing| existing.id != turn.id);
+            turns.push(turn);
+        }
+        turns
     }
 
     pub(crate) fn track_current_turn_event(&mut self, event_turn_id: &str, event: &EventMsg) {
         if let EventMsg::TurnStarted(payload) = event {
             self.turn_summary.started_at = payload.started_at;
+            self.turn_summary.last_error = None;
         }
         self.current_turn_history.handle_event(event);
         if matches!(event, EventMsg::TurnAborted(_) | EventMsg::TurnComplete(_))
             && !self.current_turn_history.has_active_turn()
         {
             self.last_terminal_turn_id = Some(event_turn_id.to_string());
+            let mut terminal_turn = self.current_turn_history.active_turn_snapshot();
+            if let Some(turn) = terminal_turn.as_mut() {
+                Self::overlay_last_error(turn, self.turn_summary.last_error.clone());
+            }
+            self.last_terminal_turn = terminal_turn
+                .filter(|turn| turn.error.is_some() || matches!(turn.status, TurnStatus::Failed));
             self.current_turn_history.reset();
+        }
+    }
+
+    fn overlay_last_error(turn: &mut Turn, error: Option<TurnError>) {
+        if let Some(error) = error {
+            turn.status = TurnStatus::Failed;
+            turn.error = Some(error);
         }
     }
 
@@ -194,11 +233,106 @@ mod tests {
     use super::*;
     use codex_app_server_protocol::ApprovalsReviewer;
     use codex_app_server_protocol::AskForApproval;
+    use codex_app_server_protocol::CodexErrorInfo;
     use codex_app_server_protocol::SandboxPolicy;
+    use codex_app_server_protocol::TurnStatus;
     use codex_protocol::config_types::CollaborationMode;
     use codex_protocol::config_types::ModeKind;
     use codex_protocol::config_types::Settings;
+    use codex_protocol::protocol::CodexErrorInfo as CoreCodexErrorInfo;
+    use codex_protocol::protocol::ErrorEvent;
+    use codex_protocol::protocol::TurnCompleteEvent;
+    use codex_protocol::protocol::TurnStartedEvent;
     use pretty_assertions::assert_eq;
+
+    #[test]
+    fn active_turn_snapshot_overlays_enriched_last_error() {
+        let mut state = ThreadState::default();
+        state.track_current_turn_event(
+            "turn-1",
+            &EventMsg::TurnStarted(TurnStartedEvent {
+                turn_id: "turn-1".to_string(),
+                trace_id: None,
+                started_at: None,
+                model_context_window: None,
+                collaboration_mode_kind: Default::default(),
+            }),
+        );
+        state.track_current_turn_event(
+            "turn-1",
+            &EventMsg::Error(ErrorEvent {
+                message: "raw error".to_string(),
+                codex_error_info: Some(CoreCodexErrorInfo::BadRequest),
+            }),
+        );
+        state.turn_summary.last_error = Some(TurnError {
+            message: "enriched error".to_string(),
+            codex_error_info: Some(CodexErrorInfo::BadRequest),
+            additional_details: None,
+            data: None,
+        });
+
+        let turn = state
+            .active_turn_snapshot()
+            .expect("active turn snapshot should exist");
+
+        assert_eq!(turn.status, TurnStatus::Failed);
+        assert_eq!(turn.error, state.turn_summary.last_error);
+    }
+
+    #[test]
+    fn live_turn_snapshots_preserve_failed_terminal_turn_after_next_turn_starts() {
+        let mut state = ThreadState::default();
+        state.track_current_turn_event("turn-1", &turn_started_event("turn-1"));
+        state.track_current_turn_event(
+            "turn-1",
+            &EventMsg::Error(ErrorEvent {
+                message: "raw error".to_string(),
+                codex_error_info: Some(CoreCodexErrorInfo::BadRequest),
+            }),
+        );
+        state.turn_summary.last_error = Some(TurnError {
+            message: "enriched error".to_string(),
+            codex_error_info: Some(CodexErrorInfo::BadRequest),
+            additional_details: None,
+            data: None,
+        });
+        state.track_current_turn_event("turn-1", &turn_complete_event("turn-1"));
+        state.track_current_turn_event("turn-2", &turn_started_event("turn-2"));
+
+        let turns = state.live_turn_snapshots();
+
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].id, "turn-1");
+        assert_eq!(turns[0].status, TurnStatus::Failed);
+        assert_eq!(
+            turns[0].error,
+            state.last_terminal_turn_snapshot().unwrap().error
+        );
+        assert_eq!(turns[1].id, "turn-2");
+        assert_eq!(turns[1].status, TurnStatus::InProgress);
+        assert_eq!(turns[1].error, None);
+    }
+
+    fn turn_started_event(turn_id: &str) -> EventMsg {
+        EventMsg::TurnStarted(TurnStartedEvent {
+            turn_id: turn_id.to_string(),
+            trace_id: None,
+            started_at: None,
+            model_context_window: None,
+            collaboration_mode_kind: Default::default(),
+        })
+    }
+
+    fn turn_complete_event(turn_id: &str) -> EventMsg {
+        EventMsg::TurnComplete(TurnCompleteEvent {
+            turn_id: turn_id.to_string(),
+            last_agent_message: None,
+            completed_at: None,
+            duration_ms: None,
+            time_to_first_token_ms: None,
+        })
+    }
 
     #[test]
     fn note_thread_settings_reports_only_effective_changes() {
