@@ -585,6 +585,12 @@ client_request_definitions! {
         serialization: thread_id(params.thread_id),
         response: v2::ThreadReadResponse,
     },
+    ThreadSuggestNextPrompt => "thread/suggestNextPrompt" {
+        params: v2::ThreadSuggestNextPromptParams,
+        // Hidden prediction must never queue interactive thread work behind its sampling request.
+        serialization: None,
+        response: v2::ThreadSuggestNextPromptResponse,
+    },
     #[experimental("thread/turns/list")]
     ThreadTurnsList => "thread/turns/list" {
         params: v2::ThreadTurnsListParams,
@@ -2029,6 +2035,26 @@ mod tests {
                 "remote-control-clients"
             ))
         );
+
+        let suggest_next_prompt_cancel = ClientRequest::ThreadSuggestNextPrompt {
+            request_id: request_id(),
+            params: v2::ThreadSuggestNextPromptParams {
+                thread_id: "suggest-thread".to_string(),
+                cancellation_token: Some("suggestion-1".to_string()),
+                cancel: true,
+            },
+        };
+        assert_eq!(suggest_next_prompt_cancel.serialization_scope(), None);
+
+        let suggest_next_prompt = ClientRequest::ThreadSuggestNextPrompt {
+            request_id: request_id(),
+            params: v2::ThreadSuggestNextPromptParams {
+                thread_id: "suggest-thread".to_string(),
+                cancellation_token: Some("suggestion-1".to_string()),
+                cancel: false,
+            },
+        };
+        assert_eq!(suggest_next_prompt.serialization_scope(), None);
     }
 
     #[test]
