@@ -62,6 +62,7 @@ use codex_login::AuthManager;
 use codex_login::CodexAuth;
 use codex_login::auth_env_telemetry::collect_auth_env_telemetry;
 use codex_login::default_client::originator;
+use codex_mcp::CODEX_APPS_MCP_SERVER_NAME;
 use codex_mcp::McpConnectionManager;
 use codex_mcp::McpRuntimeContext;
 use codex_mcp::codex_apps_tools_cache_key;
@@ -2721,10 +2722,6 @@ impl Session {
         }
     }
 
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "MCP app context rendering reads through the session-owned manager guard"
-    )]
     pub(crate) async fn build_initial_context(
         &self,
         turn_context: &TurnContext,
@@ -2816,19 +2813,25 @@ impl Session {
                     .push(PersonalitySpecInstructions::new(personality_message).render());
             }
         }
-        if turn_context.config.include_apps_instructions && turn_context.apps_enabled() {
-            let mcp_connection_manager = self.services.mcp_connection_manager.read().await;
-            let accessible_and_enabled_connectors =
-                connectors::list_accessible_and_enabled_connectors_from_manager(
-                    &mcp_connection_manager,
-                    &turn_context.config,
-                )
-                .await;
-            if let Some(apps_instructions) =
-                AppsInstructions::from_connectors(&accessible_and_enabled_connectors)
-            {
-                developer_sections.push(apps_instructions.render());
-            }
+        let include_apps_instructions =
+            if turn_context.config.include_apps_instructions && turn_context.apps_enabled() {
+                let codex_apps_tools = {
+                    let mcp_connection_manager = self.services.mcp_connection_manager.read().await;
+                    (!mcp_connection_manager.is_server_startup_pending(CODEX_APPS_MCP_SERVER_NAME))
+                        .then(|| mcp_connection_manager.codex_apps_tools_if_ready_or_cached())
+                };
+                match codex_apps_tools {
+                    None => true,
+                    Some(codex_apps_tools) => connectors::should_include_apps_instructions(
+                        &codex_apps_tools.await,
+                        &turn_context.config,
+                    ),
+                }
+            } else {
+                false
+            };
+        if include_apps_instructions {
+            developer_sections.push(AppsInstructions.render());
         }
         if turn_context.config.include_skill_instructions {
             let available_skills = build_available_skills(

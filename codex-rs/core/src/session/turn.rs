@@ -9,6 +9,7 @@ use crate::client::ModelClientSession;
 use crate::client_common::Prompt;
 use crate::client_common::ResponseEvent;
 use crate::collect_explicit_skill_mentions;
+use crate::collect_unambiguous_skill_mentions;
 use crate::compact::InitialContextInjection;
 use crate::compact::run_inline_auto_compact_task;
 use crate::compact::should_use_remote_compact_task;
@@ -483,40 +484,77 @@ async fn build_skills_and_plugins(
     let mentioned_plugins =
         collect_explicit_plugin_mentions(&user_input, loaded_plugins.capability_summaries());
     let explicitly_mentioned_apps = collect_explicit_app_ids(&user_input);
+    let skills_outcome = turn_context.turn_skills.outcome.as_ref();
+    // Structured selections and linked skill paths are unambiguous without app
+    // inventory. Load them before deciding whether the pending Apps MCP is a
+    // dependency of this turn, then reuse the injections below.
+    let unambiguous_mentioned_skills = collect_unambiguous_skill_mentions(
+        &user_input,
+        &skills_outcome.skills,
+        &skills_outcome.disabled_paths,
+    );
+    let SkillInjections {
+        items: mut skill_injections,
+        warnings: mut skill_warnings,
+    } = build_skill_injections(
+        &unambiguous_mentioned_skills,
+        Some(skills_outcome),
+        Some(&turn_context.session_telemetry),
+        &sess.services.analytics_events_client,
+        tracking.clone(),
+    )
+    .await;
+    let unambiguous_skill_may_reference_apps =
+        skill_injections_may_reference_apps(&skill_injections);
+    // Plain text skill mentions can collide with app slugs, so preserve their
+    // existing app-inventory resolution behavior.
+    let text_skill_input = user_input
+        .iter()
+        .filter(|item| matches!(item, UserInput::Text { .. }))
+        .cloned()
+        .collect::<Vec<_>>();
+    let unambiguous_text_skill_paths = collect_unambiguous_skill_mentions(
+        &text_skill_input,
+        &skills_outcome.skills,
+        &skills_outcome.disabled_paths,
+    )
+    .into_iter()
+    .map(|skill| skill.path_to_skills_md)
+    .collect::<HashSet<_>>();
+    let text_may_select_skill_requiring_app_resolution = turn_context.apps_enabled()
+        && collect_explicit_skill_mentions(
+            &text_skill_input,
+            &skills_outcome.skills,
+            &skills_outcome.disabled_paths,
+            &HashMap::new(),
+        )
+        .iter()
+        .any(|skill| !unambiguous_text_skill_paths.contains(&skill.path_to_skills_md));
     let mut explicitly_requested_mcp_servers = mentioned_plugins
         .iter()
         .flat_map(|plugin| plugin.mcp_server_names.iter().cloned())
         .collect::<HashSet<_>>();
-    if turn_context.apps_enabled() && !explicitly_mentioned_apps.is_empty() {
+    let mentioned_plugin_uses_apps = mentioned_plugins
+        .iter()
+        .any(|plugin| !plugin.app_connector_ids.is_empty());
+    if turn_context.apps_enabled()
+        && (!explicitly_mentioned_apps.is_empty()
+            || mentioned_plugin_uses_apps
+            || unambiguous_skill_may_reference_apps
+            || text_may_select_skill_requiring_app_resolution)
+    {
         explicitly_requested_mcp_servers.insert(CODEX_APPS_MCP_SERVER_NAME.to_string());
     }
-    if !explicitly_requested_mcp_servers.is_empty() {
-        let mut explicitly_requested_mcp_servers = explicitly_requested_mcp_servers
-            .into_iter()
-            .collect::<Vec<_>>();
-        explicitly_requested_mcp_servers.sort();
-        let readiness = {
-            let mcp_connection_manager = sess.services.mcp_connection_manager.read().await;
-            mcp_connection_manager.wait_for_servers_ready(&explicitly_requested_mcp_servers)
-        };
-        let failures = match readiness.or_cancel(cancellation_token).await {
-            Ok(failures) => failures,
-            Err(_) => return None,
-        };
-        for failure in failures {
-            sess.send_event(
-                turn_context,
-                EventMsg::Warning(WarningEvent {
-                    message: format!(
-                        "MCP dependency `{}` requested for this turn is unavailable: {}",
-                        failure.server, failure.error
-                    ),
-                }),
-            )
-            .await;
-        }
-    }
-    let mcp_tools = if turn_context.apps_enabled() || !mentioned_plugins.is_empty() {
+    let explicit_mcp_servers_to_rewait_after_skill_install =
+        explicitly_requested_mcp_servers.clone();
+    wait_for_explicit_mcp_servers(
+        sess,
+        turn_context,
+        cancellation_token,
+        explicitly_requested_mcp_servers,
+    )
+    .await?;
+    let mut mcp_tools = if turn_context.apps_enabled() || !mentioned_plugins.is_empty() {
         // Plugin mentions need raw MCP/app inventory even when app tools
         // are normally hidden so we can describe the plugin's currently
         // usable capabilities for this turn.
@@ -536,7 +574,7 @@ async fn build_skills_and_plugins(
     } else {
         Vec::new()
     };
-    let available_connectors = if turn_context.apps_enabled() {
+    let mut available_connectors = if turn_context.apps_enabled() {
         let connectors = codex_connectors::merge::merge_plugin_connectors_with_accessible(
             loaded_plugins
                 .effective_apps()
@@ -548,7 +586,6 @@ async fn build_skills_and_plugins(
     } else {
         Vec::new()
     };
-    let skills_outcome = turn_context.turn_skills.outcome.as_ref();
     let connector_slug_counts = build_connector_slug_counts(&available_connectors);
     let extension_injection_items =
         build_extension_turn_input_items(sess, turn_context, &user_input, cancellation_token)
@@ -561,7 +598,7 @@ async fn build_skills_and_plugins(
         &skills_outcome.disabled_paths,
         &connector_slug_counts,
     );
-    maybe_prompt_and_install_mcp_dependencies(
+    let mut skill_dependency_servers = maybe_prompt_and_install_mcp_dependencies(
         sess,
         turn_context,
         cancellation_token,
@@ -569,18 +606,65 @@ async fn build_skills_and_plugins(
         Some(sess.mcp_elicitation_reviewer()),
     )
     .await;
+    if !skill_dependency_servers.is_empty() {
+        // Installing a dependency refreshes the manager and restarts any app or
+        // plugin server already awaited for this same explicit invocation.
+        skill_dependency_servers.extend(explicit_mcp_servers_to_rewait_after_skill_install);
+        wait_for_explicit_mcp_servers(
+            sess,
+            turn_context,
+            cancellation_token,
+            skill_dependency_servers,
+        )
+        .await?;
+        mcp_tools = match sess
+            .services
+            .mcp_connection_manager
+            .read()
+            .await
+            .list_ready_or_cached_tools()
+            .or_cancel(cancellation_token)
+            .await
+        {
+            Ok(mcp_tools) => mcp_tools,
+            Err(_) if turn_context.apps_enabled() => return None,
+            Err(_) => Vec::new(),
+        };
+        if turn_context.apps_enabled() {
+            let connectors = codex_connectors::merge::merge_plugin_connectors_with_accessible(
+                loaded_plugins
+                    .effective_apps()
+                    .into_iter()
+                    .map(|connector_id| connector_id.0),
+                connectors::accessible_connectors_from_mcp_tools(&mcp_tools),
+            );
+            available_connectors =
+                connectors::with_app_enabled_state(connectors, &turn_context.config);
+        }
+    }
 
+    let preloaded_skill_paths = unambiguous_mentioned_skills
+        .iter()
+        .map(|skill| &skill.path_to_skills_md)
+        .collect::<HashSet<_>>();
+    let remaining_mentioned_skills = mentioned_skills
+        .iter()
+        .filter(|skill| !preloaded_skill_paths.contains(&skill.path_to_skills_md))
+        .cloned()
+        .collect::<Vec<_>>();
     let SkillInjections {
-        items: skill_injections,
-        warnings: skill_warnings,
+        items: remaining_skill_injections,
+        warnings: remaining_skill_warnings,
     } = build_skill_injections(
-        &mentioned_skills,
+        &remaining_mentioned_skills,
         Some(skills_outcome),
         Some(&turn_context.session_telemetry),
         &sess.services.analytics_events_client,
         tracking.clone(),
     )
     .await;
+    skill_injections.extend(remaining_skill_injections);
+    skill_warnings.extend(remaining_skill_warnings);
 
     for message in skill_warnings {
         sess.send_event(turn_context, EventMsg::Warning(WarningEvent { message }))
@@ -681,6 +765,53 @@ async fn build_extension_turn_input_items(
     }
 
     Some(items)
+}
+
+async fn wait_for_explicit_mcp_servers(
+    sess: &Session,
+    turn_context: &TurnContext,
+    cancellation_token: &CancellationToken,
+    servers: HashSet<String>,
+) -> Option<()> {
+    if servers.is_empty() {
+        return Some(());
+    }
+    let mut servers = servers.into_iter().collect::<Vec<_>>();
+    servers.sort();
+    let readiness = {
+        let mcp_connection_manager = sess.services.mcp_connection_manager.read().await;
+        mcp_connection_manager.wait_for_servers_ready(&servers)
+    };
+    let failures = readiness.or_cancel(cancellation_token).await.ok()?;
+    for failure in failures {
+        sess.send_event(
+            turn_context,
+            EventMsg::Warning(WarningEvent {
+                message: format!(
+                    "MCP dependency `{}` requested for this turn is unavailable: {}",
+                    failure.server, failure.error
+                ),
+            }),
+        )
+        .await;
+    }
+    Some(())
+}
+
+fn skill_injections_may_reference_apps(
+    skill_injections: &[crate::injection::SkillInjection],
+) -> bool {
+    skill_injections
+        .iter()
+        .any(|skill| skill_contents_may_reference_apps(&skill.contents))
+}
+
+fn skill_contents_may_reference_apps(contents: &str) -> bool {
+    let mentions = crate::injection::extract_tool_mentions(contents);
+    mentions.plain_names().next().is_some()
+        || mentions
+            .paths()
+            .any(|path| tool_kind_for_path(path) == ToolMentionKind::App)
 }
 
 async fn track_turn_resolved_config_analytics(

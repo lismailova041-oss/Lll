@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use crate::test_codex::TestCodexBuilder;
 use crate::test_codex::test_codex;
 use anyhow::Result;
@@ -72,6 +74,8 @@ impl AppsTestServer {
             CONNECTOR_DESCRIPTION.to_string(),
             /*searchable*/ true,
             /*include_app_only_tool*/ false,
+            /*include_connector_tools*/ true,
+            /*tools_list_delay*/ None,
         )
         .await;
         Ok(Self {
@@ -83,6 +87,19 @@ impl AppsTestServer {
         server: &MockServer,
         connector_name: &str,
     ) -> Result<Self> {
+        Self::mount_with_connector_name_and_tools_list_delay(
+            server,
+            connector_name,
+            /*tools_list_delay*/ None,
+        )
+        .await
+    }
+
+    pub async fn mount_with_connector_name_and_tools_list_delay(
+        server: &MockServer,
+        connector_name: &str,
+        tools_list_delay: Option<Duration>,
+    ) -> Result<Self> {
         mount_oauth_metadata(server).await;
         mount_connectors_directory(server).await;
         mount_streamable_http_json_rpc(
@@ -91,6 +108,8 @@ impl AppsTestServer {
             CONNECTOR_DESCRIPTION.to_string(),
             /*searchable*/ false,
             /*include_app_only_tool*/ false,
+            /*include_connector_tools*/ true,
+            tools_list_delay,
         )
         .await;
         Ok(Self {
@@ -110,6 +129,26 @@ impl AppsTestServer {
             CONNECTOR_DESCRIPTION.to_string(),
             matches!(tool_loading, AppsTestToolLoading::Searchable),
             /*include_app_only_tool*/ true,
+            /*include_connector_tools*/ true,
+            /*tools_list_delay*/ None,
+        )
+        .await;
+        Ok(Self {
+            chatgpt_base_url: server.uri(),
+        })
+    }
+
+    pub async fn mount_without_tools(server: &MockServer) -> Result<Self> {
+        mount_oauth_metadata(server).await;
+        mount_connectors_directory(server).await;
+        mount_streamable_http_json_rpc(
+            server,
+            CONNECTOR_NAME.to_string(),
+            CONNECTOR_DESCRIPTION.to_string(),
+            /*searchable*/ false,
+            /*include_app_only_tool*/ false,
+            /*include_connector_tools*/ false,
+            /*tools_list_delay*/ None,
         )
         .await;
         Ok(Self {
@@ -264,6 +303,8 @@ async fn mount_streamable_http_json_rpc(
     connector_description: String,
     searchable: bool,
     include_app_only_tool: bool,
+    include_connector_tools: bool,
+    tools_list_delay: Option<Duration>,
 ) {
     Mock::given(method("POST"))
         .and(path_regex("^/api/codex/apps/?$"))
@@ -272,6 +313,8 @@ async fn mount_streamable_http_json_rpc(
             connector_description,
             searchable,
             include_app_only_tool,
+            include_connector_tools,
+            tools_list_delay,
         })
         .mount(server)
         .await;
@@ -282,6 +325,8 @@ struct CodexAppsJsonRpcResponder {
     connector_description: String,
     searchable: bool,
     include_app_only_tool: bool,
+    include_connector_tools: bool,
+    tools_list_delay: Option<Duration>,
 }
 
 impl Respond for CodexAppsJsonRpcResponder {
@@ -425,6 +470,13 @@ impl Respond for CodexAppsJsonRpcResponder {
                         "nextCursor": null
                     }
                 });
+                if !self.include_connector_tools
+                    && let Some(tools) = response
+                        .pointer_mut("/result/tools")
+                        .and_then(Value::as_array_mut)
+                {
+                    tools.clear();
+                }
                 if self.searchable
                     && let Some(tools) = response
                         .pointer_mut("/result/tools")
@@ -475,7 +527,12 @@ impl Respond for CodexAppsJsonRpcResponder {
                         }
                     }));
                 }
-                ResponseTemplate::new(200).set_body_json(response)
+                let response = ResponseTemplate::new(/*s*/ 200).set_body_json(response);
+                if let Some(delay) = self.tools_list_delay {
+                    response.set_delay(delay)
+                } else {
+                    response
+                }
             }
             "tools/call" => {
                 let id = body.get("id").cloned().unwrap_or(Value::Null);

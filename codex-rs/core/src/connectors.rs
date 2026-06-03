@@ -97,19 +97,10 @@ pub async fn list_accessible_connectors_from_mcp_tools(
     )
 }
 
-pub(crate) async fn list_accessible_and_enabled_connectors_from_manager(
-    mcp_connection_manager: &McpConnectionManager,
-    config: &Config,
-) -> Vec<AppInfo> {
-    with_app_enabled_state(
-        accessible_connectors_from_mcp_tools(
-            &mcp_connection_manager.list_ready_or_cached_tools().await,
-        ),
-        config,
-    )
-    .into_iter()
-    .filter(|connector| connector.is_accessible && connector.is_enabled)
-    .collect()
+pub(crate) fn should_include_apps_instructions(mcp_tools: &[ToolInfo], config: &Config) -> bool {
+    with_app_enabled_state(accessible_connectors_from_mcp_tools(mcp_tools), config)
+        .into_iter()
+        .any(|connector| connector.is_accessible && connector.is_enabled)
 }
 
 pub(crate) async fn list_tool_suggest_discoverable_tools_with_auth(
