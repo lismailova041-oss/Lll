@@ -243,6 +243,7 @@ pub(crate) async fn run_turn(
         let turn_metadata_header = turn_context
             .turn_metadata_state
             .current_header_value_for_model_request(&window_id);
+
         match run_sampling_request(
             Arc::clone(&sess),
             Arc::clone(&turn_context),
