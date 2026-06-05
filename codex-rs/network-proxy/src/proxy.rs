@@ -148,14 +148,6 @@ impl NetworkProxyBuilder {
         self
     }
 
-    pub fn blocked_request_observer<O>(mut self, observer: O) -> Self
-    where
-        O: BlockedRequestObserver,
-    {
-        self.blocked_request_observer = Some(Arc::new(observer));
-        self
-    }
-
     pub fn blocked_request_observer_arc(
         mut self,
         observer: Arc<dyn BlockedRequestObserver>,
