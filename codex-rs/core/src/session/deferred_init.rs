@@ -1,4 +1,5 @@
 use super::*;
+use crate::environment_selection::ResolvedTurnEnvironments;
 use crate::session::session::BaseInstructionsOrigin;
 use std::sync::atomic::Ordering;
 
@@ -101,12 +102,116 @@ impl Session {
             .await;
     }
 
+    async fn ensure_plugin_initialization_ready(&self) {
+        self.plugin_initialization_ready
+            .get_or_init(|| self.initialize_plugins_and_skills())
+            .await;
+    }
+
+    pub(crate) async fn ensure_turn_initialization_ready(&self) {
+        tokio::join!(
+            self.ensure_deferred_initialization_ready(),
+            self.ensure_plugin_initialization_ready(),
+        );
+    }
+
+    #[expect(
+        clippy::await_holding_invalid_type,
+        reason = "the session-owned MCP manager must remain exclusively locked while adding servers"
+    )]
+    async fn initialize_plugins_and_skills(&self) {
+        let config = self.get_config().await;
+        let plugin_outcome = self
+            .services
+            .plugins_manager
+            .plugins_for_config(&config.plugins_config_input())
+            .await;
+        let effective_skill_roots = plugin_outcome.effective_plugin_skill_roots();
+        let skills_input = skills_load_input_from_config(config.as_ref(), effective_skill_roots);
+        let environments = {
+            let state = self.state.lock().await;
+            state
+                .session_configuration
+                .environment_selections()
+                .to_vec()
+        };
+        let resolved_environments = crate::environment_selection::resolve_environment_selections(
+            self.services.environment_manager.as_ref(),
+            &environments,
+        )
+        .ok();
+        let fs = resolved_environments
+            .as_ref()
+            .and_then(ResolvedTurnEnvironments::primary_filesystem);
+        let skills = self
+            .services
+            .skills_manager
+            .skills_for_config(&skills_input, fs)
+            .await;
+        for err in skills.errors {
+            error!(
+                "failed to load skill {}: {}",
+                err.path.display(),
+                err.message
+            );
+        }
+
+        let hooks = super::build_hooks_with_plugins(
+            config.as_ref(),
+            self.services.user_shell.as_ref(),
+            &plugin_outcome,
+        );
+        for warning in hooks.startup_warnings() {
+            self.send_event_raw(Event {
+                id: INITIAL_SUBMIT_ID.to_owned(),
+                msg: EventMsg::Warning(WarningEvent {
+                    message: warning.clone(),
+                }),
+            })
+            .await;
+        }
+        self.services.hooks.store(Arc::new(hooks));
+
+        let mcp_config = config.to_mcp_config_with_plugins(&plugin_outcome);
+        let auth = self.services.auth_manager.auth().await;
+        let mcp_servers = codex_mcp::effective_mcp_servers(&mcp_config, auth.as_ref());
+        let tool_plugin_provenance = codex_mcp::tool_plugin_provenance(&mcp_config);
+        let runtime_context =
+            match resolved_environments.and_then(|resolved| resolved.primary().cloned()) {
+                Some(turn_environment) => McpRuntimeContext::new(
+                    Arc::clone(&self.services.environment_manager),
+                    turn_environment.cwd.to_path_buf(),
+                ),
+                None => McpRuntimeContext::new(
+                    Arc::clone(&self.services.environment_manager),
+                    config.cwd.to_path_buf(),
+                ),
+            };
+        self.services
+            .mcp_connection_manager
+            .write()
+            .await
+            .add_servers(
+                &mcp_servers,
+                mcp_config.mcp_oauth_credentials_store_mode,
+                INITIAL_SUBMIT_ID.to_owned(),
+                self.get_tx_event(),
+                runtime_context,
+                config.codex_home.to_path_buf(),
+                codex_apps_tools_cache_key(auth.as_ref()),
+                mcp_config.client_elicitation_capability,
+                tool_plugin_provenance,
+                auth.as_ref(),
+            )
+            .await;
+    }
+
     #[expect(
         clippy::await_holding_invalid_type,
         reason = "the prewarm gate must stay locked until the handle is installed"
     )]
     pub(crate) async fn finish_deferred_initialization(self: &Arc<Self>) {
-        self.ensure_deferred_initialization_ready().await;
+        self.ensure_turn_initialization_ready().await;
         let mut prewarm_pending = self.model_catalog_prewarm_pending.lock().await;
         if self.shutdown_requested.load(Ordering::SeqCst) || !*prewarm_pending {
             return;
