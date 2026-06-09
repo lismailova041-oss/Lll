@@ -4,6 +4,7 @@ use std::sync::Weak;
 use codex_app_server_protocol::ServerNotification;
 use codex_app_server_protocol::ThreadGoal;
 use codex_app_server_protocol::ThreadGoalUpdatedNotification;
+use codex_app_server_protocol::WarningNotification;
 use codex_core::NewThread;
 use codex_core::StartThreadOptions;
 use codex_core::ThreadManager;
@@ -49,6 +50,7 @@ where
     }
     codex_guardian::install(&mut builder, guardian_agent_spawner);
     codex_memories_extension::install(&mut builder, codex_otel::global());
+    codex_skills_extension::install(&mut builder);
     codex_web_search_extension::install(&mut builder, auth_manager.clone());
     codex_image_generation_extension::install(&mut builder, auth_manager);
     Arc::new(builder.build())
@@ -103,6 +105,15 @@ impl ExtensionEventSink for AppServerExtensionEventSink {
                         ))
                         .await;
                 });
+            }
+            EventMsg::Warning(warning_event) => {
+                self.outgoing
+                    .try_send_server_notification(ServerNotification::Warning(
+                        WarningNotification {
+                            thread_id: None,
+                            message: warning_event.message,
+                        },
+                    ));
             }
             msg => {
                 tracing::debug!(event_id = %event.id, ?msg, "dropping unsupported extension event");
