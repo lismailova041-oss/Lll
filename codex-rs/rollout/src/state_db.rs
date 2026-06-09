@@ -1,4 +1,3 @@
-use crate::config::RolloutConfig;
 use crate::config::RolloutConfigView;
 use crate::list::Cursor;
 use crate::list::SortDirection;
@@ -39,12 +38,15 @@ const STARTUP_BACKFILL_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 /// This is the process entry point for local state: it opens the SQLite-backed
 /// runtime, applies rollout metadata backfills as needed, and returns the
 /// initialized handle.
-pub async fn init(config: &impl RolloutConfigView) -> Option<StateDbHandle> {
-    let config = RolloutConfig::from_view(config);
+pub async fn init(
+    config: &impl RolloutConfigView,
+    sqlite_journal_mode: codex_state::RuntimeSqliteJournalMode,
+) -> Option<StateDbHandle> {
     match try_init_with_roots(
-        config.codex_home,
-        config.sqlite_home,
-        config.model_provider_id,
+        config.codex_home().to_path_buf(),
+        config.sqlite_home().to_path_buf(),
+        sqlite_journal_mode,
+        config.model_provider_id().to_string(),
     )
     .await
     {
@@ -60,12 +62,15 @@ pub async fn init(config: &impl RolloutConfigView) -> Option<StateDbHandle> {
 ///
 /// Prefer [`init`] unless the caller needs to surface the exact failure after
 /// tracing or UI setup has completed.
-pub async fn try_init(config: &impl RolloutConfigView) -> anyhow::Result<StateDbHandle> {
-    let config = RolloutConfig::from_view(config);
+pub async fn try_init(
+    config: &impl RolloutConfigView,
+    sqlite_journal_mode: codex_state::RuntimeSqliteJournalMode,
+) -> anyhow::Result<StateDbHandle> {
     try_init_with_roots(
-        config.codex_home,
-        config.sqlite_home,
-        config.model_provider_id,
+        config.codex_home().to_path_buf(),
+        config.sqlite_home().to_path_buf(),
+        sqlite_journal_mode,
+        config.model_provider_id().to_string(),
     )
     .await
 }
@@ -73,11 +78,13 @@ pub async fn try_init(config: &impl RolloutConfigView) -> anyhow::Result<StateDb
 async fn try_init_with_roots(
     codex_home: PathBuf,
     sqlite_home: PathBuf,
+    sqlite_journal_mode: codex_state::RuntimeSqliteJournalMode,
     default_model_provider_id: String,
 ) -> anyhow::Result<StateDbHandle> {
     try_init_with_roots_inner(
         codex_home,
         sqlite_home,
+        sqlite_journal_mode,
         default_model_provider_id,
         /*backfill_lease_seconds*/ None,
     )
@@ -88,12 +95,14 @@ async fn try_init_with_roots(
 async fn try_init_with_roots_and_backfill_lease(
     codex_home: PathBuf,
     sqlite_home: PathBuf,
+    sqlite_journal_mode: codex_state::RuntimeSqliteJournalMode,
     default_model_provider_id: String,
     backfill_lease_seconds: i64,
 ) -> anyhow::Result<StateDbHandle> {
     try_init_with_roots_inner(
         codex_home,
         sqlite_home,
+        sqlite_journal_mode,
         default_model_provider_id,
         Some(backfill_lease_seconds),
     )
@@ -103,18 +112,22 @@ async fn try_init_with_roots_and_backfill_lease(
 async fn try_init_with_roots_inner(
     codex_home: PathBuf,
     sqlite_home: PathBuf,
+    sqlite_journal_mode: codex_state::RuntimeSqliteJournalMode,
     default_model_provider_id: String,
     backfill_lease_seconds: Option<i64>,
 ) -> anyhow::Result<StateDbHandle> {
-    let runtime =
-        codex_state::StateRuntime::init(sqlite_home.clone(), default_model_provider_id.clone())
-            .await
-            .map_err(|err| {
-                anyhow::anyhow!(
-                    "failed to initialize state runtime at {}: {err}",
-                    sqlite_home.display()
-                )
-            })?;
+    let runtime = codex_state::StateRuntime::init_with_journal_mode(
+        sqlite_home.clone(),
+        default_model_provider_id.clone(),
+        sqlite_journal_mode,
+    )
+    .await
+    .map_err(|err| {
+        anyhow::anyhow!(
+            "failed to initialize state runtime at {}: {err}",
+            sqlite_home.display()
+        )
+    })?;
     let backfill_gate_started = Instant::now();
     let backfill_gate_result = wait_for_backfill_gate(
         runtime.as_ref(),
@@ -210,7 +223,10 @@ fn emit_startup_warning(message: &str) {
 ///
 /// Unlike [`init`], this helper does not run rollout backfill. It is for
 /// optional local reads from non-owning contexts such as remote app-server mode.
-pub async fn get_state_db(config: &impl RolloutConfigView) -> Option<StateDbHandle> {
+pub async fn get_state_db(
+    config: &impl RolloutConfigView,
+    sqlite_journal_mode: codex_state::RuntimeSqliteJournalMode,
+) -> Option<StateDbHandle> {
     let state_path = codex_state::state_db_path(config.sqlite_home());
     if !tokio::fs::try_exists(&state_path).await.unwrap_or(false) {
         codex_state::record_fallback(
@@ -220,9 +236,10 @@ pub async fn get_state_db(config: &impl RolloutConfigView) -> Option<StateDbHand
         );
         return None;
     }
-    let runtime = match codex_state::StateRuntime::init(
+    let runtime = match codex_state::StateRuntime::init_with_journal_mode(
         config.sqlite_home().to_path_buf(),
         config.model_provider_id().to_string(),
+        sqlite_journal_mode,
     )
     .await
     {
