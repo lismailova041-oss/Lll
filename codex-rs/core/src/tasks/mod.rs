@@ -550,6 +550,31 @@ impl Session {
         true
     }
 
+    async fn drain_guardian_reviews(
+        &self,
+        turn_context: &TurnContext,
+        drain: crate::guardian::GuardianReviewDrain,
+    ) {
+        let crate::guardian::GuardianReviewDrainOutcome::Forced { events, reason } =
+            drain.drain().await
+        else {
+            return;
+        };
+        let fallback_emitted = !events.is_empty();
+        for mut event in events {
+            event.completed_at_ms = Some(crate::turn_timing::now_unix_timestamp_ms());
+            self.send_event(turn_context, EventMsg::GuardianAssessment(event))
+                .await;
+        }
+        crate::guardian::emit_guardian_review_cleanup_metric(
+            &self.services.session_telemetry,
+            reason,
+            fallback_emitted,
+        );
+        self.guardian_review_session
+            .shutdown_in_background(&self.services.runtime_handle);
+    }
+
     pub async fn on_task_finished(
         self: &Arc<Self>,
         turn_context: Arc<TurnContext>,
@@ -570,6 +595,8 @@ impl Session {
         let Some(turn_state) = turn_state else {
             return;
         };
+        self.drain_guardian_reviews(turn_context.as_ref(), turn_context.guardian_reviews.close())
+            .await;
         let pending_input = self
             .input_queue
             .take_pending_input_for_turn_state(turn_state.as_ref())
@@ -784,12 +811,16 @@ impl Session {
 
     async fn handle_task_abort(self: &Arc<Self>, task: RunningTask, reason: TurnAbortReason) {
         let sub_id = task.turn_context.sub_id.clone();
-        if task.cancellation_token.is_cancelled() {
+        let guardian_drain = task.turn_context.guardian_reviews.close();
+        let task_already_cancelled = task.cancellation_token.is_cancelled();
+        task.cancellation_token.cancel();
+        if task_already_cancelled {
+            self.drain_guardian_reviews(task.turn_context.as_ref(), guardian_drain)
+                .await;
             return;
         }
 
         trace!(task_kind = ?task.kind, sub_id, "aborting running task");
-        task.cancellation_token.cancel();
         task.turn_context
             .turn_metadata_state
             .cancel_git_enrichment_task();
@@ -811,6 +842,8 @@ impl Session {
         ));
         session_task
             .abort(session_ctx, Arc::clone(&task.turn_context))
+            .await;
+        self.drain_guardian_reviews(task.turn_context.as_ref(), guardian_drain)
             .await;
 
         if reason == TurnAbortReason::Interrupted
