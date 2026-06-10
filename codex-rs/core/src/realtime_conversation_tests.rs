@@ -1,5 +1,5 @@
+use super::RealtimeAssistantOutput;
 use super::RealtimeHandoffState;
-use super::RealtimeSessionKind;
 use super::realtime_delegation_from_handoff;
 use super::realtime_request_headers;
 use super::realtime_text_from_handoff_request;
@@ -8,6 +8,7 @@ use async_channel::bounded;
 use codex_config::config_toml::RealtimeWsVersion;
 use codex_protocol::protocol::RealtimeHandoffRequested;
 use codex_protocol::protocol::RealtimeTranscriptEntry;
+use codex_utils_output_truncation::approx_token_count;
 use pretty_assertions::assert_eq;
 
 #[test]
@@ -126,18 +127,82 @@ fn wraps_realtime_delegation_input_with_xml_escaping_without_transcript() {
 }
 
 #[tokio::test]
-async fn clears_active_handoff_explicitly() {
+async fn assistant_outputs_preserve_active_handoff_until_turn_completion() {
     let (tx, _rx) = bounded(1);
-    let state = RealtimeHandoffState::new(tx, RealtimeSessionKind::V1);
-
+    let state = RealtimeHandoffState::new(tx);
     *state.active_handoff.lock().await = Some("handoff_1".to_string());
-    assert_eq!(
-        state.active_handoff.lock().await.clone(),
-        Some("handoff_1".to_string())
-    );
 
-    *state.active_handoff.lock().await = None;
-    assert_eq!(state.active_handoff.lock().await.clone(), None);
+    assert_eq!(
+        state.assistant_output("working".to_string()).await,
+        RealtimeAssistantOutput {
+            handoff_id: Some("handoff_1".to_string()),
+            output_text: "working".to_string(),
+        }
+    );
+    assert_eq!(
+        state.active_handoff.lock().await.as_deref(),
+        Some("handoff_1")
+    );
+    assert_eq!(
+        state.assistant_output("finished".to_string()).await,
+        RealtimeAssistantOutput {
+            handoff_id: Some("handoff_1".to_string()),
+            output_text: "finished".to_string(),
+        }
+    );
+    assert_eq!(
+        state.active_handoff.lock().await.as_deref(),
+        Some("handoff_1")
+    );
+    state.finish_turn().await;
+    assert_eq!(state.active_handoff.lock().await.as_deref(), None);
+}
+
+#[tokio::test]
+async fn assistant_output_without_handoff_has_no_active_id() {
+    let (tx, _rx) = bounded(1);
+    let state = RealtimeHandoffState::new(tx);
+
+    assert_eq!(
+        state.assistant_output("working".to_string()).await,
+        RealtimeAssistantOutput {
+            handoff_id: None,
+            output_text: "working".to_string(),
+        }
+    );
+    assert_eq!(
+        state.assistant_output("finished".to_string()).await,
+        RealtimeAssistantOutput {
+            handoff_id: None,
+            output_text: "finished".to_string(),
+        }
+    );
+}
+
+#[tokio::test]
+async fn assistant_output_is_capped_for_realtime_context() {
+    let (tx, _rx) = bounded(1);
+    let state = RealtimeHandoffState::new(tx);
+    *state.active_handoff.lock().await = Some("handoff_1".to_string());
+    let output = state
+        .assistant_output(format!("start {} end", "middle ".repeat(2_000)))
+        .await;
+
+    assert_eq!(output.handoff_id.as_deref(), Some("handoff_1"));
+    assert!(approx_token_count(&output.output_text) <= 1_000);
+    assert!(output.output_text.starts_with("start "));
+    assert!(output.output_text.ends_with(" end"));
+    assert!(output.output_text.contains("tokens truncated"));
+}
+
+#[tokio::test]
+async fn finishing_turn_consumes_handoff() {
+    let (tx, _rx) = bounded(1);
+    let state = RealtimeHandoffState::new(tx);
+    *state.active_handoff.lock().await = Some("handoff_1".to_string());
+
+    state.finish_turn().await;
+    assert_eq!(state.active_handoff.lock().await.as_deref(), None);
 }
 
 #[test]

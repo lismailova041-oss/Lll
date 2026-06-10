@@ -2165,6 +2165,8 @@ async fn conversation_user_text_turn_is_not_sent_to_realtime() -> Result<()> {
             "session": { "id": "sess_user_text", "instructions": "backend prompt" }
         })],
         vec![],
+        vec![],
+        vec![],
     ]])
     .await;
 
@@ -2327,7 +2329,7 @@ async fn realtime_v2_noop_tool_call_returns_empty_function_output_without_respon
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn conversation_mirrors_assistant_message_text_to_realtime_handoff() -> Result<()> {
+async fn conversation_sends_terminal_assistant_message_to_realtime_handoff() -> Result<()> {
     skip_if_no_network!(Ok(()));
 
     let api_server = start_mock_server().await;
@@ -2435,7 +2437,7 @@ async fn conversation_mirrors_assistant_message_text_to_realtime_handoff() -> Re
     );
     assert_eq!(
         realtime_connections[0][1].body_json()["output_text"].as_str(),
-        Some("\"Agent Final Message\":\n\nassistant says hi")
+        Some("assistant says hi")
     );
 
     realtime_server.shutdown().await;
@@ -2443,7 +2445,7 @@ async fn conversation_mirrors_assistant_message_text_to_realtime_handoff() -> Re
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn conversation_handoff_persists_across_item_done_until_turn_complete() -> Result<()> {
+async fn conversation_sends_each_assistant_message_once() -> Result<()> {
     skip_if_no_network!(Ok(()));
 
     let (gate_second_message_tx, gate_second_message_rx) = oneshot::channel();
@@ -2490,10 +2492,7 @@ async fn conversation_handoff_persists_across_item_done_until_turn_complete() ->
                 "input_transcript": "delegate now"
             }),
         ],
-        vec![json!({
-            "type": "conversation.item.done",
-            "item": { "id": "item_item_done" }
-        })],
+        vec![],
         vec![],
     ]])
     .await;
@@ -2539,47 +2538,19 @@ async fn conversation_handoff_persists_across_item_done_until_turn_complete() ->
     })
     .await;
 
-    let first_append = realtime_server
+    let first_output = realtime_server
         .wait_for_request(/*connection_index*/ 0, /*request_index*/ 1)
         .await;
     assert_eq!(
-        first_append.body_json()["type"].as_str(),
-        Some("conversation.handoff.append")
+        first_output.body_json(),
+        json!({
+            "type": "conversation.handoff.append",
+            "handoff_id": "handoff_item_done",
+            "output_text": "assistant message 1"
+        })
     );
-    assert_eq!(
-        first_append.body_json()["handoff_id"].as_str(),
-        Some("handoff_item_done")
-    );
-    assert_eq!(
-        first_append.body_json()["output_text"].as_str(),
-        Some("\"Agent Final Message\":\n\nassistant message 1")
-    );
-
-    let _ = wait_for_event_match(&test.codex, |msg| match msg {
-        EventMsg::RealtimeConversationRealtime(RealtimeConversationRealtimeEvent {
-            payload: RealtimeEvent::ConversationItemDone { item_id },
-        }) if item_id == "item_item_done" => Some(()),
-        _ => None,
-    })
-    .await;
 
     let _ = gate_second_message_tx.send(());
-
-    let second_append = realtime_server
-        .wait_for_request(/*connection_index*/ 0, /*request_index*/ 2)
-        .await;
-    assert_eq!(
-        second_append.body_json()["type"].as_str(),
-        Some("conversation.handoff.append")
-    );
-    assert_eq!(
-        second_append.body_json()["handoff_id"].as_str(),
-        Some("handoff_item_done")
-    );
-    assert_eq!(
-        second_append.body_json()["output_text"].as_str(),
-        Some("\"Agent Final Message\":\n\nassistant message 2")
-    );
 
     let completion = completions
         .into_iter()
@@ -2592,6 +2563,150 @@ async fn conversation_handoff_persists_across_item_done_until_turn_complete() ->
         matches!(event, EventMsg::TurnComplete(_))
     })
     .await;
+
+    let second_output = realtime_server
+        .wait_for_request(/*connection_index*/ 0, /*request_index*/ 2)
+        .await;
+    assert_eq!(
+        second_output.body_json(),
+        json!({
+            "type": "conversation.handoff.append",
+            "handoff_id": "handoff_item_done",
+            "output_text": "assistant message 2"
+        })
+    );
+    let duplicate_output = timeout(
+        Duration::from_millis(200),
+        realtime_server.wait_for_request(/*connection_index*/ 0, /*request_index*/ 3),
+    )
+    .await;
+    assert!(
+        duplicate_output.is_err(),
+        "each assistant message should be emitted exactly once"
+    );
+
+    realtime_server.shutdown().await;
+    api_server.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conversation_clears_handoff_after_turn_abort() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let (gate_first_turn_tx, gate_first_turn_rx) = oneshot::channel();
+    let first_chunks = vec![
+        StreamingSseChunk {
+            gate: None,
+            body: sse_event(responses::ev_response_created("resp-1")),
+        },
+        StreamingSseChunk {
+            gate: Some(gate_first_turn_rx),
+            body: sse_event(responses::ev_completed("resp-1")),
+        },
+    ];
+    let second_chunks = vec![
+        StreamingSseChunk {
+            gate: None,
+            body: sse_event(responses::ev_response_created("resp-2")),
+        },
+        StreamingSseChunk {
+            gate: None,
+            body: sse_event(responses::ev_assistant_message(
+                "msg-2",
+                "assistant after abort",
+            )),
+        },
+        StreamingSseChunk {
+            gate: None,
+            body: sse_event(responses::ev_completed("resp-2")),
+        },
+    ];
+    let (api_server, _completions) =
+        start_streaming_sse_server(vec![first_chunks, second_chunks]).await;
+
+    let realtime_server = start_websocket_server(vec![vec![
+        vec![
+            json!({
+                "type": "session.updated",
+                "session": { "id": "sess_abort", "instructions": "backend prompt" }
+            }),
+            json!({
+                "type": "conversation.input_transcript.delta",
+                "delta": "delegate then abort"
+            }),
+            json!({
+                "type": "conversation.handoff.requested",
+                "handoff_id": "handoff_abort",
+                "item_id": "item_abort",
+                "input_transcript": "delegate then abort"
+            }),
+        ],
+        vec![],
+    ]])
+    .await;
+
+    let mut builder = test_codex().with_config({
+        let realtime_base_url = realtime_server.uri().to_string();
+        move |config| {
+            config.experimental_realtime_ws_base_url = Some(realtime_base_url);
+            config.realtime.version = RealtimeWsVersion::V1;
+        }
+    });
+    let test = builder.build_with_streaming_server(&api_server).await?;
+
+    test.codex
+        .submit(Op::RealtimeConversationStart(ConversationStartParams {
+            model: None,
+            output_modality: RealtimeOutputModality::Audio,
+            prompt: Some(Some("backend prompt".to_string())),
+            realtime_session_id: None,
+            transport: None,
+            version: None,
+            voice: None,
+        }))
+        .await?;
+
+    let _ = wait_for_event_match(&test.codex, |msg| match msg {
+        EventMsg::RealtimeConversationRealtime(RealtimeConversationRealtimeEvent {
+            payload: RealtimeEvent::HandoffRequested(handoff),
+        }) if handoff.handoff_id == "handoff_abort" => Some(()),
+        _ => None,
+    })
+    .await;
+    api_server.wait_for_request_count(/*count*/ 1).await;
+
+    test.codex.submit(Op::Interrupt).await?;
+    wait_for_event(&test.codex, |event| {
+        matches!(event, EventMsg::TurnAborted(_))
+    })
+    .await;
+    let _ = gate_first_turn_tx.send(());
+
+    test.codex
+        .submit(Op::UserInput {
+            items: vec![UserInput::Text {
+                text: "continue after abort".to_string(),
+                text_elements: Vec::new(),
+            }],
+            final_output_json_schema: None,
+            responsesapi_client_metadata: None,
+            additional_context: Default::default(),
+            thread_settings: Default::default(),
+        })
+        .await?;
+
+    let output = realtime_server
+        .wait_for_request(/*connection_index*/ 0, /*request_index*/ 1)
+        .await;
+    assert_eq!(
+        output.body_json(),
+        json!({
+            "type": "conversation.handoff.append",
+            "handoff_id": "codex",
+            "output_text": "assistant after abort"
+        })
+    );
 
     realtime_server.shutdown().await;
     api_server.shutdown().await;
@@ -3141,7 +3256,7 @@ async fn delegated_turn_user_role_echo_does_not_redelegate_and_still_forwards_au
     );
     assert_eq!(
         mirrored_request_body["output_text"].as_str(),
-        Some("\"Agent Final Message\":\n\nassistant says hi")
+        Some("assistant says hi")
     );
 
     let audio_out = wait_for_event_match(&test.codex, |msg| match msg {
