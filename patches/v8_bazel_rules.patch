@@ -1,184 +1,44 @@
 # What: adapt upstream V8 Bazel rules to this workspace's hermetic toolchains
 # and externally provided dependencies.
 # Scope: Bazel BUILD/defs/BUILD.icu integration only, including dependency
-# wiring, generated sources, and visibility; no standalone V8 source patching.
+# wiring, generated sources, snapshot tool configuration, and visibility;
+# no standalone V8 source patching.
 
-diff --git a/orig/v8-14.9.207.2/bazel/defs.bzl b/mod/v8-14.9.207.2/bazel/defs.bzl
-index bbe1495..6673518 100644
---- a/orig/v8-14.9.207.2/bazel/defs.bzl
-+++ b/mod/v8-14.9.207.2/bazel/defs.bzl
-@@ -33,9 +33,21 @@ _create_option_int = rule(
- )
- 
- def v8_flag(name, default = False):
--    _create_option_flag(name = name, build_setting_default = default)
--    native.config_setting(name = "is_" + name, flag_values = {name: "True"})
--    native.config_setting(name = "is_not_" + name, flag_values = {name: "False"})
-+    _create_option_flag(
-+        name = name,
-+        build_setting_default = default,
-+        visibility = ["//visibility:public"],
-+    )
-+    native.config_setting(
-+        name = "is_" + name,
-+        flag_values = {name: "True"},
-+        visibility = ["//visibility:public"],
-+    )
-+    native.config_setting(
-+        name = "is_not_" + name,
-+        flag_values = {name: "False"},
-+        visibility = ["//visibility:public"],
-+    )
- 
- def v8_string(name, default = ""):
-     _create_option_string(name = name, build_setting_default = default)
-@@ -97,7 +109,13 @@ v8_config = rule(
- 
- def _default_args():
-     return struct(
--        deps = [":define_flags", "@libcxx//:libc++"],
-+        deps = [":define_flags"] + select({
-+            "@v8//:is_v8_use_rusty_v8_custom_libcxx": [
-+                "@@//third_party/v8:rusty_v8_custom_libcxx_headers",
-+                "@@//third_party/v8:rusty_v8_custom_libcxx_runtime",
-+            ],
-+            "//conditions:default": [],
-+        }),
-         defines = select({
-             "@v8//bazel/config:is_windows": [
-                 "UNICODE",
-@@ -127,12 +145,15 @@ def _default_args():
-             ],
-             "//conditions:default": [],
-         }) + select({
--            "@v8//bazel/config:is_clang": [
--                "-Wno-invalid-offsetof",
--                "-Wno-deprecated-this-capture",
--                "-Wno-deprecated-declarations",
--                "-std=c++20",
-+            "@v8//:is_v8_use_rusty_v8_custom_libcxx": [
-+                "-nostdinc++",
-+                "-D_LIBCPP_DISABLE_VISIBILITY_ANNOTATIONS",
-+                "-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_EXTENSIVE",
-+                "-D_LIBCPP_INSTRUMENTED_WITH_ASAN=0",
-+                "-D_LIBCXXABI_DISABLE_VISIBILITY_ANNOTATIONS",
-             ],
-+            "//conditions:default": [],
-+        }) + select({
-             "@v8//bazel/config:is_gcc": [
-                 "-Wno-extra",
-                 "-Wno-array-bounds",
-@@ -152,9 +173,17 @@ def _default_args():
-                 "-std=gnu++2a",
-             ],
-             "@v8//bazel/config:is_windows": [
--                "/std:c++20",
-+                "-Wno-invalid-offsetof",
-+                "-Wno-deprecated-this-capture",
-+                "-Wno-deprecated-declarations",
-+                "-std=c++20",
-+            ],
-+            "//conditions:default": [
-+                "-Wno-invalid-offsetof",
-+                "-Wno-deprecated-this-capture",
-+                "-Wno-deprecated-declarations",
-+                "-std=c++20",
-             ],
--            "//conditions:default": [],
-         }) + select({
-             "@v8//bazel/config:is_gcc_fastbuild": [
-                 # Non-debug builds without optimizations fail because
-@@ -178,12 +207,12 @@ def _default_args():
-         includes = ["include"],
-         linkopts = select({
-             "@v8//bazel/config:is_windows": [
--                "Winmm.lib",
--                "DbgHelp.lib",
--                "Advapi32.lib",
-+                "-lwinmm",
-+                "-ldbghelp",
-+                "-ladvapi32",
-             ],
-             "@v8//bazel/config:is_macos": ["-pthread"],
--            "//conditions:default": ["-Wl,--no-as-needed -ldl -latomic -pthread"],
-+            "//conditions:default": ["-Wl,--no-as-needed -ldl -pthread"],
-         }) + select({
-             ":should_add_rdynamic": ["-rdynamic"],
-             "//conditions:default": [],
-@@ -459,6 +488,11 @@
- def _mksnapshot(ctx):
-     prefix = ctx.attr.prefix
-     suffix = ctx.attr.suffix
-+    # Windows cross-builds use Linux for the exec configuration, but the
-+    # snapshot generator must match the target ABI and run on the Windows
-+    # runner. Action strategies only choose where an action runs; they cannot
-+    # change this executable from the exec to the target configuration.
-+    tool = ctx.executable.target_tool if ctx.attr.target_os == "win" else ctx.executable.tool
-     outs = [
-         ctx.actions.declare_file(prefix + "/snapshot" + suffix + ".cc"),
-         ctx.actions.declare_file(prefix + "/embedded" + suffix + ".S"),
-@@ -477,6 +511,6 @@
-             outs[1].path,
-         ] + ctx.attr.args,
--        executable = ctx.executable.tool,
-+        executable = tool,
-         progress_message = "Running mksnapshot",
-     )
-     return [DefaultInfo(files = depset(outs))]
-@@ -491,6 +525,12 @@
-             executable = True,
-             cfg = "exec",
-         ),
-+        "target_tool": attr.label(
-+            mandatory = True,
-+            allow_files = True,
-+            executable = True,
-+            cfg = "target",
-+        ),
-         "target_os": attr.string(mandatory = True),
-         "prefix": attr.string(mandatory = True),
-         "suffix": attr.string(mandatory = True),
-@@ -504,6 +544,7 @@
-         args = args,
-         prefix = "noicu",
-         tool = ":noicu/mksnapshot" + suffix,
-+        target_tool = ":noicu/mksnapshot" + suffix,
-         suffix = suffix,
-         target_os = select({
-             "@v8//bazel/config:is_macos": "mac",
-@@ -516,6 +557,7 @@
-         args = args,
-         prefix = "icu",
-         tool = ":icu/mksnapshot" + suffix,
-+        target_tool = ":icu/mksnapshot" + suffix,
-         suffix = suffix,
-         target_os = select({
-             "@v8//bazel/config:is_macos": "mac",
 diff --git a/orig/v8-14.9.207.2/BUILD.bazel b/mod/v8-14.9.207.2/BUILD.bazel
-index b432f86..28c567b 100644
+index b432f86..16e254b 100644
 --- a/orig/v8-14.9.207.2/BUILD.bazel
 +++ b/mod/v8-14.9.207.2/BUILD.bazel
-@@ -148,6 +148,10 @@ v8_flag(name = "v8_enable_trace_maps")
- 
+@@ -20,6 +20,7 @@ load(
+     "v8_string",
+     "v8_torque_files",
+ )
++load(":bazel/mksnapshot_test.bzl", "mksnapshot_test_suite")
+ load(":bazel/v8-non-pointer-compression.bzl", "v8_binary_non_pointer_compression")
+
+ # =================================================
+@@ -148,6 +149,12 @@ v8_flag(name = "v8_enable_trace_maps")
+
  v8_flag(name = "v8_enable_v8_checks")
- 
+
 +v8_flag(name = "v8_enable_sandbox")
 +
 +v8_flag(name = "v8_use_rusty_v8_custom_libcxx")
 +
++v8_flag(name = "v8_use_target_mksnapshot")
++
  v8_flag(name = "v8_enable_verify_csa")
- 
+
  v8_flag(name = "v8_enable_verify_heap")
-@@ -313,7 +317,7 @@ v8_int(
+@@ -313,7 +320,7 @@ v8_int(
  # If no explicit value for v8_enable_pointer_compression, we set it to 'none'.
  v8_string(
      name = "v8_enable_pointer_compression",
 -    default = "none",
 +    default = "False",
  )
- 
+
  # Default setting for v8_enable_pointer_compression.
-@@ -513,6 +517,7 @@ v8_config(
+@@ -513,6 +520,7 @@ v8_config(
          "v8_enable_slow_dchecks": "ENABLE_SLOW_DCHECKS",
          "v8_enable_runtime_call_stats": "V8_RUNTIME_CALL_STATS",
          "v8_enable_snapshot_native_code_counters": "V8_SNAPSHOT_NATIVE_CODE_COUNTERS",
@@ -186,10 +46,10 @@ index b432f86..28c567b 100644
          "v8_enable_trace_maps": "V8_TRACE_MAPS",
          "v8_enable_turbofan": "V8_ENABLE_TURBOFAN",
          "v8_enable_v8_checks": "V8_ENABLE_CHECKS",
-@@ -4125,28 +4130,14 @@ filegroup(
+@@ -4125,28 +4133,14 @@ filegroup(
      }),
  )
- 
+
 -v8_library(
 -  name = "lib_dragonbox",
 -  srcs = ["third_party/dragonbox/src/include/dragonbox/dragonbox.h"],
@@ -203,7 +63,7 @@ index b432f86..28c567b 100644
 +    name = "lib_dragonbox",
 +    actual = "@dragonbox//:dragonbox",
  )
- 
+
 -v8_library(
 -  name = "lib_fp16",
 -  srcs = ["third_party/fp16/src/include/fp16.h"],
@@ -219,9 +79,9 @@ index b432f86..28c567b 100644
 +    name = "lib_fp16",
 +    actual = "@fp16//:fp16",
  )
- 
+
  filegroup(
-@@ -4441,6 +4432,20 @@ genrule(
+@@ -4441,6 +4435,20 @@ genrule(
      srcs = [
          "include/js_protocol.pdl",
          "src/inspector/inspector_protocol_config.json",
@@ -242,7 +102,7 @@ index b432f86..28c567b 100644
      ],
      outs = [
          "include/inspector/Debugger.h",
-@@ -4462,15 +4467,19 @@ genrule(
+@@ -4462,15 +4470,19 @@ genrule(
          "src/inspector/protocol/Schema.cpp",
          "src/inspector/protocol/Schema.h",
      ],
@@ -265,11 +125,11 @@ index b432f86..28c567b 100644
 +        requirement("markupsafe"),
      ],
  )
- 
-@@ -4484,6 +4493,35 @@ filegroup(
+
+@@ -4484,6 +4496,35 @@ filegroup(
      ],
  )
- 
+
 +cc_library(
 +    name = "rusty_v8_internal_headers",
 +    hdrs = [
@@ -302,10 +162,19 @@ index b432f86..28c567b 100644
  filegroup(
      name = "d8_files",
      srcs = [
-@@ -4603,16 +4641,9 @@ cc_library(
+@@ -4543,6 +4584,8 @@ v8_mksnapshot(
+     }),
+ )
+
++mksnapshot_test_suite(name = "mksnapshot_rule_tests")
++
+ # =================================================
+ # Libraries rules
+ # =================================================
+@@ -4603,16 +4646,9 @@ cc_library(
      ],
  )
- 
+
 -cc_library(
 -  name = "simdutf",
 -  srcs = ["third_party/simdutf/simdutf.cpp"],
@@ -320,9 +189,9 @@ index b432f86..28c567b 100644
 +    name = "simdutf",
 +    actual = "@simdutf//:simdutf",
  )
- 
+
  v8_library(
-@@ -4629,7 +4660,7 @@ v8_library(
+@@ -4629,7 +4665,7 @@ v8_library(
      copts = ["-Wno-implicit-fallthrough"],
      icu_deps = [
          ":icu/generated_torque_definitions_headers",
@@ -331,7 +200,7 @@ index b432f86..28c567b 100644
      ],
      icu_srcs = [
          ":generated_regexp_special_case",
-@@ -4644,7 +4675,7 @@ v8_library(
+@@ -4644,7 +4680,7 @@ v8_library(
      ],
      deps = [
          ":lib_dragonbox",
@@ -340,15 +209,15 @@ index b432f86..28c567b 100644
          ":lib_fp16",
          ":simdutf",
          ":v8_libbase",
-@@ -4700,6 +4731,7 @@ alias(
+@@ -4700,6 +4736,7 @@ alias(
  alias(
      name = "core_lib_icu",
      actual = "icu/v8",
 +    visibility = ["//visibility:public"],
  )
- 
+
  v8_library(
-@@ -4751,7 +4783,7 @@ v8_binary(
+@@ -4751,7 +4788,7 @@ v8_binary(
      ],
      deps = [
          ":v8_libbase",
@@ -356,8 +225,8 @@ index b432f86..28c567b 100644
 +        "@icu//:icu",
      ],
  )
- 
-@@ -4791,9 +4823,20 @@ v8_binary(
+
+@@ -4791,9 +4828,20 @@ v8_binary(
          ":icu/generated_torque_initializers",
          ":icu/v8_initializers_files",
      ],
@@ -433,7 +302,7 @@ index 5fda2f4..8c3c372 100644
 +    deps = CUSTOM_LIBCXX_DEPS,
      alwayslink = 1,
  )
- 
+
 @@ -65,19 +84,16 @@ cc_library(
      ]),
      copts = select({
@@ -456,7 +325,7 @@ index 5fda2f4..8c3c372 100644
 +    deps = [":icuuc"] + CUSTOM_LIBCXX_DEPS,
      alwayslink = 1,
  )
- 
+
 @@ -93,13 +109,10 @@ cc_library(
      ]),
      copts = select({
@@ -481,3 +350,304 @@ index 5fda2f4..8c3c372 100644
 +    ] + CUSTOM_LIBCXX_DEPS,
      alwayslink = 1,
  )
+diff --git a/orig/v8-14.9.207.2/bazel/defs.bzl b/mod/v8-14.9.207.2/bazel/defs.bzl
+index bbe1495..934d074 100644
+--- a/orig/v8-14.9.207.2/bazel/defs.bzl
++++ b/mod/v8-14.9.207.2/bazel/defs.bzl
+@@ -33,9 +33,21 @@ _create_option_int = rule(
+ )
+
+ def v8_flag(name, default = False):
+-    _create_option_flag(name = name, build_setting_default = default)
+-    native.config_setting(name = "is_" + name, flag_values = {name: "True"})
+-    native.config_setting(name = "is_not_" + name, flag_values = {name: "False"})
++    _create_option_flag(
++        name = name,
++        build_setting_default = default,
++        visibility = ["//visibility:public"],
++    )
++    native.config_setting(
++        name = "is_" + name,
++        flag_values = {name: "True"},
++        visibility = ["//visibility:public"],
++    )
++    native.config_setting(
++        name = "is_not_" + name,
++        flag_values = {name: "False"},
++        visibility = ["//visibility:public"],
++    )
+
+ def v8_string(name, default = ""):
+     _create_option_string(name = name, build_setting_default = default)
+@@ -97,7 +109,13 @@ v8_config = rule(
+
+ def _default_args():
+     return struct(
+-        deps = [":define_flags", "@libcxx//:libc++"],
++        deps = [":define_flags"] + select({
++            "@v8//:is_v8_use_rusty_v8_custom_libcxx": [
++                "@@//third_party/v8:rusty_v8_custom_libcxx_headers",
++                "@@//third_party/v8:rusty_v8_custom_libcxx_runtime",
++            ],
++            "//conditions:default": [],
++        }),
+         defines = select({
+             "@v8//bazel/config:is_windows": [
+                 "UNICODE",
+@@ -127,12 +145,15 @@ def _default_args():
+             ],
+             "//conditions:default": [],
+         }) + select({
+-            "@v8//bazel/config:is_clang": [
+-                "-Wno-invalid-offsetof",
+-                "-Wno-deprecated-this-capture",
+-                "-Wno-deprecated-declarations",
+-                "-std=c++20",
++            "@v8//:is_v8_use_rusty_v8_custom_libcxx": [
++                "-nostdinc++",
++                "-D_LIBCPP_DISABLE_VISIBILITY_ANNOTATIONS",
++                "-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_EXTENSIVE",
++                "-D_LIBCPP_INSTRUMENTED_WITH_ASAN=0",
++                "-D_LIBCXXABI_DISABLE_VISIBILITY_ANNOTATIONS",
+             ],
++            "//conditions:default": [],
++        }) + select({
+             "@v8//bazel/config:is_gcc": [
+                 "-Wno-extra",
+                 "-Wno-array-bounds",
+@@ -152,9 +173,17 @@ def _default_args():
+                 "-std=gnu++2a",
+             ],
+             "@v8//bazel/config:is_windows": [
+-                "/std:c++20",
++                "-Wno-invalid-offsetof",
++                "-Wno-deprecated-this-capture",
++                "-Wno-deprecated-declarations",
++                "-std=c++20",
++            ],
++            "//conditions:default": [
++                "-Wno-invalid-offsetof",
++                "-Wno-deprecated-this-capture",
++                "-Wno-deprecated-declarations",
++                "-std=c++20",
+             ],
+-            "//conditions:default": [],
+         }) + select({
+             "@v8//bazel/config:is_gcc_fastbuild": [
+                 # Non-debug builds without optimizations fail because
+@@ -178,12 +207,12 @@ def _default_args():
+         includes = ["include"],
+         linkopts = select({
+             "@v8//bazel/config:is_windows": [
+-                "Winmm.lib",
+-                "DbgHelp.lib",
+-                "Advapi32.lib",
++                "-lwinmm",
++                "-ldbghelp",
++                "-ladvapi32",
+             ],
+             "@v8//bazel/config:is_macos": ["-pthread"],
+-            "//conditions:default": ["-Wl,--no-as-needed -ldl -latomic -pthread"],
++            "//conditions:default": ["-Wl,--no-as-needed -ldl -pthread"],
+         }) + select({
+             ":should_add_rdynamic": ["-rdynamic"],
+             "//conditions:default": [],
+@@ -459,6 +488,7 @@ def _mksnapshot(ctx):
+ def _mksnapshot(ctx):
+     prefix = ctx.attr.prefix
+     suffix = ctx.attr.suffix
++    tool = ctx.executable.target_tool if ctx.attr.use_target_tool else ctx.executable.tool
+     outs = [
+         ctx.actions.declare_file(prefix + "/snapshot" + suffix + ".cc"),
+         ctx.actions.declare_file(prefix + "/embedded" + suffix + ".S"),
+@@ -476,7 +506,7 @@ def _mksnapshot(ctx):
+             "--embedded_src",
+             outs[1].path,
+         ] + ctx.attr.args,
+-        executable = ctx.executable.tool,
++        executable = tool,
+         progress_message = "Running mksnapshot",
+     )
+     return [DefaultInfo(files = depset(outs))]
+@@ -491,9 +521,16 @@ _v8_mksnapshot = rule(
+             executable = True,
+             cfg = "exec",
+         ),
++        "target_tool": attr.label(
++            mandatory = True,
++            allow_files = True,
++            executable = True,
++            cfg = "target",
++        ),
++        "use_target_tool": attr.bool(mandatory = True),
+         "target_os": attr.string(mandatory = True),
+         "prefix": attr.string(mandatory = True),
+         "suffix": attr.string(mandatory = True),
+     },
+     cfg = v8_target_cpu_transition,
+ )
+@@ -504,11 +541,17 @@ def v8_mksnapshot(name, args, suffix = ""):
+         args = args,
+         prefix = "noicu",
+         tool = ":noicu/mksnapshot" + suffix,
++        target_tool = ":noicu/mksnapshot" + suffix,
++        use_target_tool = select({
++            "@v8//:is_v8_use_target_mksnapshot": True,
++            "//conditions:default": False,
++        }),
+         suffix = suffix,
+         target_os = select({
++            "@v8//bazel/config:is_android": "android",
++            "@v8//bazel/config:is_linux": "linux",
+             "@v8//bazel/config:is_macos": "mac",
+             "@v8//bazel/config:is_windows": "win",
+-            "//conditions:default": "",
+         }),
+     )
+     _v8_mksnapshot(
+@@ -516,11 +559,17 @@ def v8_mksnapshot(name, args, suffix = ""):
+         args = args,
+         prefix = "icu",
+         tool = ":icu/mksnapshot" + suffix,
++        target_tool = ":icu/mksnapshot" + suffix,
++        use_target_tool = select({
++            "@v8//:is_v8_use_target_mksnapshot": True,
++            "//conditions:default": False,
++        }),
+         suffix = suffix,
+         target_os = select({
++            "@v8//bazel/config:is_android": "android",
++            "@v8//bazel/config:is_linux": "linux",
+             "@v8//bazel/config:is_macos": "mac",
+             "@v8//bazel/config:is_windows": "win",
+-            "//conditions:default": "",
+         }),
+     )
+
+diff --git a/mod/v8-14.9.207.2/bazel/mksnapshot_test.bzl b/mod/v8-14.9.207.2/bazel/mksnapshot_test.bzl
+new file mode 100644
+index 0000000..78cbdc5
+--- /dev/null
++++ b/mod/v8-14.9.207.2/bazel/mksnapshot_test.bzl
+@@ -0,0 +1,121 @@
++"""Analysis tests for V8 snapshot tool configuration."""
++
++load("//:bazel/defs.bzl", "v8_target_cpu_transition")
++load("@bazel_skylib//lib:unittest.bzl", "analysistest", "asserts")
++load("@rules_cc//cc/common:cc_info.bzl", "CcInfo")
++
++def _mksnapshot_tool_test_impl(ctx):
++    env = analysistest.begin(ctx)
++    actions = [
++        action
++        for action in analysistest.target_actions(env)
++        if action.mnemonic == "V8Mksnapshot"
++    ]
++    asserts.equals(env, 1, len(actions))
++    if actions:
++        argv = actions[0].argv
++        executable = argv[0]
++        if ctx.attr.expect_target_tool:
++            asserts.true(env, executable.endswith("mksnapshot.exe"))
++        else:
++            asserts.true(env, executable.endswith("/mksnapshot"))
++        target_os_index = argv.index("--target_os")
++        asserts.equals(env, ctx.attr.expected_target_os, argv[target_os_index + 1])
++    return analysistest.end(env)
++
++def _exec_define_flags_probe_impl(ctx):
++    return [ctx.attr._define_flags[CcInfo]]
++
++_exec_define_flags_probe = rule(
++    implementation = _exec_define_flags_probe_impl,
++    attrs = {
++        "target_os": attr.string(mandatory = True),
++        "_define_flags": attr.label(
++            default = "//:define_flags",
++            cfg = "exec",
++            providers = [CcInfo],
++        ),
++    },
++    cfg = v8_target_cpu_transition,
++)
++
++def _snapshot_exec_defines_test_impl(ctx):
++    env = analysistest.begin(ctx)
++    defines = analysistest.target_under_test(env)[CcInfo].compilation_context.defines.to_list()
++    asserts.true(env, "V8_TARGET_OS_LINUX" in defines)
++    asserts.false(env, "V8_TARGET_OS_MACOS" in defines)
++    return analysistest.end(env)
++
++_windows_host_mksnapshot_tool_test = analysistest.make(
++    _mksnapshot_tool_test_impl,
++    attrs = {
++        "expected_target_os": attr.string(),
++        "expect_target_tool": attr.bool(),
++    },
++    config_settings = {
++        "//command_line_option:platforms": "@@//:windows_x86_64_gnullvm",
++    },
++)
++
++_windows_target_mksnapshot_tool_test = analysistest.make(
++    _mksnapshot_tool_test_impl,
++    attrs = {
++        "expected_target_os": attr.string(),
++        "expect_target_tool": attr.bool(),
++    },
++    config_settings = {
++        "@@v8+//:v8_use_target_mksnapshot": True,
++        "//command_line_option:platforms": "@@//:windows_x86_64_gnullvm",
++    },
++)
++
++_mac_host_mksnapshot_tool_test = analysistest.make(
++    _mksnapshot_tool_test_impl,
++    attrs = {
++        "expected_target_os": attr.string(),
++        "expect_target_tool": attr.bool(),
++    },
++    config_settings = {
++        "//command_line_option:platforms": "@@llvm+//platforms:macos_amd64",
++    },
++)
++
++_snapshot_exec_defines_test = analysistest.make(
++    _snapshot_exec_defines_test_impl,
++)
++
++def mksnapshot_test_suite(name):
++    _windows_host_mksnapshot_tool_test(
++        name = name + "_windows_uses_host_tool_test",
++        expected_target_os = "win",
++        target_under_test = "//:icu/generated_snapshot_files",
++    )
++    _windows_target_mksnapshot_tool_test(
++        name = name + "_windows_uses_target_tool_test",
++        expected_target_os = "win",
++        expect_target_tool = True,
++        target_under_test = "//:icu/generated_snapshot_files",
++    )
++    _mac_host_mksnapshot_tool_test(
++        name = name + "_mac_uses_host_tool_test",
++        expected_target_os = "mac",
++        target_under_test = "//:icu/generated_snapshot_files",
++    )
++    _exec_define_flags_probe(
++        name = name + "_mac_exec_define_flags",
++        target_os = "mac",
++    )
++    _snapshot_exec_defines_test(
++        name = name + "_mac_exec_uses_linux_defines_test",
++        target_under_test = ":" + name + "_mac_exec_define_flags",
++    )
++
++    native.test_suite(
++        name = name,
++        tests = [
++            name + "_mac_exec_uses_linux_defines_test",
++            name + "_mac_uses_host_tool_test",
++            name + "_windows_uses_host_tool_test",
++            name + "_windows_uses_target_tool_test",
++        ],
++    )
