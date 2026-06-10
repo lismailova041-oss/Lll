@@ -1144,6 +1144,11 @@ pub async fn run_main(
             None
         }
     };
+    if let Some(otel) = otel.as_ref()
+        && let Some(executable) = arg0_paths.codex_self_exe.clone()
+    {
+        otel.configure_statsig_metrics_uploader(executable);
+    }
     crate::legacy_core::otel_init::record_process_start(otel.as_ref(), otel_originator.as_str());
     crate::legacy_core::otel_init::install_sqlite_telemetry(
         otel.as_ref(),
@@ -1306,7 +1311,7 @@ pub async fn run_main(
         .with(otel_tracing_layer)
         .try_init();
 
-    run_ratatui_app(
+    let app_result = run_ratatui_app(
         cli,
         arg0_paths,
         loader_overrides,
@@ -1324,7 +1329,13 @@ pub async fn run_main(
         environment_manager,
     )
     .await
-    .map_err(|err| std::io::Error::other(err.to_string()))
+    .map_err(|err| std::io::Error::other(err.to_string()));
+
+    if let Some(otel) = otel {
+        otel.shutdown_on_process_exit();
+    }
+
+    app_result
 }
 
 #[allow(clippy::too_many_arguments)]
