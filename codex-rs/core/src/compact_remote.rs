@@ -223,6 +223,7 @@ async fn run_remote_compact_task_inner_impl(
         personality: turn_context.personality,
         output_schema: None,
         output_schema_strict: true,
+        max_output_tokens: None,
     };
     let window_id = sess.current_window_id().await;
     let turn_metadata_header = turn_context
