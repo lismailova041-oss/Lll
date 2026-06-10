@@ -46,7 +46,6 @@ use codex_features::Feature;
 use codex_model_provider_info::ModelProviderInfo;
 use codex_utils_absolute_path::AbsolutePathBuf;
 
-use super::GUARDIAN_REVIEW_TIMEOUT;
 use super::GUARDIAN_REVIEWER_NAME;
 use super::GuardianApprovalRequest;
 use super::prompt::GuardianPromptMode;
@@ -76,6 +75,7 @@ pub(crate) struct GuardianReviewSessionParams {
     pub(crate) reasoning_effort: Option<ReasoningEffortConfig>,
     pub(crate) reasoning_summary: ReasoningSummaryConfig,
     pub(crate) personality: Option<Personality>,
+    pub(crate) review_timeout: Duration,
     pub(crate) external_cancel: Option<CancellationToken>,
 }
 
@@ -312,7 +312,7 @@ impl GuardianReviewSessionManager {
         &self,
         params: GuardianReviewSessionParams,
     ) -> (GuardianReviewSessionOutcome, GuardianReviewAnalyticsResult) {
-        let deadline = tokio::time::Instant::now() + GUARDIAN_REVIEW_TIMEOUT;
+        let deadline = tokio::time::Instant::now() + params.review_timeout;
         let next_reuse_key = GuardianReviewSessionReuseKey::from_spawn_config(&params.spawn_config);
         let mut stale_trunk_to_shutdown = None;
         let mut spawned_trunk = false;
@@ -911,6 +911,10 @@ fn event_matches_turn(event: &Event, expected_turn_id: &str) -> bool {
     }
 }
 
+/// Builds the locked-down config used by Guardian review sessions.
+///
+/// Provider-level retries are disabled because the Guardian retry wrapper owns
+/// the complete retry budget and must issue at most one additional review.
 pub(crate) fn build_guardian_review_session_config(
     parent_config: &Config,
     live_network_config: Option<codex_network_proxy::NetworkProxyConfig>,
@@ -920,6 +924,8 @@ pub(crate) fn build_guardian_review_session_config(
     let mut guardian_config = parent_config.clone();
     guardian_config.model = Some(active_model.to_string());
     guardian_config.model_reasoning_effort = reasoning_effort;
+    guardian_config.model_provider.request_max_retries = Some(0);
+    guardian_config.model_provider.stream_max_retries = Some(0);
     guardian_config.include_skill_instructions = false;
     guardian_config.base_instructions = Some(
         parent_config
@@ -1147,6 +1153,7 @@ mod tests {
             reasoning_effort,
             reasoning_summary,
             personality,
+            review_timeout: super::super::GUARDIAN_REVIEW_TIMEOUT,
             external_cancel: None,
         }
     }

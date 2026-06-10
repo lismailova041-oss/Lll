@@ -1342,6 +1342,7 @@ async fn guardian_request_model_for_auto_review_override(
         },
         Some("Sandbox denied outbound git push to github.com.".to_string()),
         guardian_output_schema(),
+        GUARDIAN_REVIEW_TIMEOUT,
         /*external_cancel*/ None,
     )
     .await;
@@ -1453,6 +1454,7 @@ async fn guardian_review_request_layout_matches_model_visible_request_snapshot()
         request,
         Some("Sandbox denied outbound git push to github.com.".to_string()),
         guardian_output_schema(),
+        GUARDIAN_REVIEW_TIMEOUT,
         /*external_cancel*/ None,
     )
     .await;
@@ -1631,6 +1633,7 @@ async fn guardian_reuses_prompt_cache_key_and_appends_prior_reviews() -> anyhow:
         first_request,
         Some("First retry reason".to_string()),
         guardian_output_schema(),
+        GUARDIAN_REVIEW_TIMEOUT,
         /*external_cancel*/ None,
     )
     .await;
@@ -1675,6 +1678,7 @@ async fn guardian_reuses_prompt_cache_key_and_appends_prior_reviews() -> anyhow:
         second_request,
         Some("Second retry reason".to_string()),
         guardian_output_schema(),
+        GUARDIAN_REVIEW_TIMEOUT,
         /*external_cancel*/ None,
     )
     .await;
@@ -1715,6 +1719,7 @@ async fn guardian_reuses_prompt_cache_key_and_appends_prior_reviews() -> anyhow:
         third_request,
         Some("Third retry reason".to_string()),
         guardian_output_schema(),
+        GUARDIAN_REVIEW_TIMEOUT,
         /*external_cancel*/ None,
     )
     .await;
@@ -1906,6 +1911,7 @@ async fn guardian_reused_trunk_ignores_stale_prior_turn_completion() -> anyhow::
         },
         /*retry_reason*/ None,
         guardian_output_schema(),
+        GUARDIAN_REVIEW_TIMEOUT,
         /*external_cancel*/ None,
     )
     .await;
@@ -1948,6 +1954,7 @@ async fn guardian_reused_trunk_ignores_stale_prior_turn_completion() -> anyhow::
         },
         /*retry_reason*/ None,
         guardian_output_schema(),
+        GUARDIAN_REVIEW_TIMEOUT,
         /*external_cancel*/ None,
     )
     .await;
@@ -2072,7 +2079,8 @@ async fn guardian_review_surfaces_responses_api_errors_in_rejection_reason() -> 
     let rejection_message =
         guardian_rejection_message(session.as_ref(), "review-shell-guardian-error").await;
     assert!(
-        rejection_message.contains("Reason: Automatic approval review failed:")
+        rejection_message
+            .contains("Reason: Automatic approval review failed because the reviewer returned")
             && rejection_message.contains(error_message),
         "rejection message should include guardian rationale: {rejection_message}"
     );
@@ -2541,6 +2549,10 @@ async fn guardian_review_session_config_keeps_bedrock_provider_for_bedrock_gpt_5
     )
     .expect("guardian config");
 
+    let mut expected_model_provider =
+        ModelProviderInfo::create_amazon_bedrock_provider(/*aws*/ None);
+    expected_model_provider.request_max_retries = Some(0);
+    expected_model_provider.stream_max_retries = Some(0);
     assert_eq!(
         (
             guardian_config.model,
@@ -2550,7 +2562,7 @@ async fn guardian_review_session_config_keeps_bedrock_provider_for_bedrock_gpt_5
         (
             Some(AMAZON_BEDROCK_GPT_5_4_MODEL_ID.to_string()),
             AMAZON_BEDROCK_PROVIDER_ID.to_string(),
-            ModelProviderInfo::create_amazon_bedrock_provider(/*aws*/ None),
+            expected_model_provider,
         )
     );
 }

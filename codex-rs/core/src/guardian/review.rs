@@ -17,7 +17,9 @@ use codex_protocol::protocol::ReviewDecision;
 use codex_protocol::protocol::SubAgentSource;
 use codex_protocol::protocol::TurnAbortReason;
 use codex_protocol::protocol::WarningEvent;
+use rand::Rng;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
@@ -58,6 +60,14 @@ const GUARDIAN_TIMEOUT_INSTRUCTIONS: &str = concat!(
     "You may retry once, or ask the user for guidance or explicit approval.",
 );
 
+const GUARDIAN_AVAILABILITY_RETRY_WARNING: &str = concat!(
+    "Automatic approval review is temporarily unavailable. ",
+    "Retrying once before blocking the action.",
+);
+const GUARDIAN_TIMEOUT_RETRY_WARNING: &str = "Automatic approval review timed out. Retrying once.";
+const GUARDIAN_RETRY_MAX_DELAY: Duration = Duration::from_secs(3);
+const GUARDIAN_TIMEOUT_RETRY_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub(crate) fn new_guardian_review_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
@@ -75,11 +85,20 @@ pub(crate) async fn guardian_rejection_message(session: &Session, review_id: &st
             source: GuardianAssessmentDecisionSource::Agent,
         });
     match rejection.source {
-        GuardianAssessmentDecisionSource::Agent => format!(
-            "This action was rejected due to unacceptable risk.\nReason: {}\n{}",
-            rejection.rationale.trim(),
-            GUARDIAN_REJECTION_INSTRUCTIONS
-        ),
+        GuardianAssessmentDecisionSource::Agent => {
+            let rationale = rejection.rationale.trim();
+            if rationale.starts_with("Automatic approval review failed")
+                || rationale.starts_with("Automatic approval review could not")
+            {
+                format!(
+                    "Automatic approval review could not complete, so this action was blocked.\nReason: {rationale}\n{GUARDIAN_REJECTION_INSTRUCTIONS}",
+                )
+            } else {
+                format!(
+                    "This action was rejected due to unacceptable risk.\nReason: {rationale}\n{GUARDIAN_REJECTION_INSTRUCTIONS}",
+                )
+            }
+        }
     }
 }
 
@@ -100,6 +119,13 @@ pub(super) enum GuardianReviewError {
     Parse { message: String },
     Timeout,
     Cancelled,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct GuardianRetryPlan {
+    warning: &'static str,
+    max_delay: Duration,
+    timeout: Duration,
 }
 
 impl GuardianReviewError {
@@ -130,6 +156,69 @@ impl GuardianReviewError {
             Self::Cancelled => GuardianReviewFailureReason::Cancelled,
         }
     }
+
+    fn retry_plan(&self) -> Option<GuardianRetryPlan> {
+        match self {
+            Self::Timeout => Some(GuardianRetryPlan {
+                warning: GUARDIAN_TIMEOUT_RETRY_WARNING,
+                max_delay: Duration::ZERO,
+                timeout: GUARDIAN_TIMEOUT_RETRY_TIMEOUT,
+            }),
+            Self::Session { message } if session_error_is_retryable(message) => {
+                Some(GuardianRetryPlan {
+                    warning: GUARDIAN_AVAILABILITY_RETRY_WARNING,
+                    max_delay: GUARDIAN_RETRY_MAX_DELAY,
+                    timeout: GUARDIAN_REVIEW_TIMEOUT,
+                })
+            }
+            Self::PromptBuild { .. }
+            | Self::Session { .. }
+            | Self::Parse { .. }
+            | Self::Cancelled => None,
+        }
+    }
+
+    fn retry_reason(&self) -> String {
+        match self {
+            Self::Session { .. } => concat!(
+                "The previous automatic approval review was temporarily unavailable. ",
+                "Retry the review once before blocking the action."
+            )
+            .to_string(),
+            Self::Timeout => concat!(
+                "The previous automatic approval review timed out. ",
+                "Retry the review once before blocking the action."
+            )
+            .to_string(),
+            Self::PromptBuild { .. } | Self::Parse { .. } | Self::Cancelled => {
+                "Automatic approval review is not retryable.".to_string()
+            }
+        }
+    }
+}
+
+fn session_error_is_retryable(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    [
+        "429",
+        "500",
+        "502",
+        "503",
+        "504",
+        "capacity",
+        "connection",
+        "internal server error",
+        "overload",
+        "rate limit",
+        "service unavailable",
+        "temporarily unavailable",
+        "timed out",
+        "timeout",
+        "too many requests",
+        "transport",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle))
 }
 
 fn guardian_risk_level_str(level: GuardianRiskLevel) -> &'static str {
@@ -335,7 +424,7 @@ async fn run_guardian_review(
 
     let schema = guardian_output_schema();
     let terminal_action = action_summary.clone();
-    let (outcome, analytics_result) = Box::pin(run_guardian_review_session(
+    let (outcome, analytics_result) = Box::pin(run_guardian_review_session_with_retry(
         session.clone(),
         turn.clone(),
         request,
@@ -462,15 +551,26 @@ async fn run_guardian_review(
             GuardianReviewError::PromptBuild { .. }
             | GuardianReviewError::Session { .. }
             | GuardianReviewError::Parse { .. } => {
-                let message = match &error {
-                    GuardianReviewError::PromptBuild { message }
-                    | GuardianReviewError::Session { message }
-                    | GuardianReviewError::Parse { message } => message,
+                let rationale = match &error {
+                    GuardianReviewError::PromptBuild { message } => {
+                        format!(
+                            "Automatic approval review could not build the review prompt: {message}"
+                        )
+                    }
+                    GuardianReviewError::Session { message } => {
+                        format!(
+                            "Automatic approval review failed because the reviewer returned an error: {message}"
+                        )
+                    }
+                    GuardianReviewError::Parse { message } => {
+                        format!(
+                            "Automatic approval review failed because the reviewer returned an unreadable response: {message}"
+                        )
+                    }
                     GuardianReviewError::Timeout | GuardianReviewError::Cancelled => {
-                        "guardian review failed"
+                        "Automatic approval review failed.".to_string()
                     }
                 };
-                let rationale = format!("Automatic approval review failed: {message}");
                 track_guardian_review(
                     session.as_ref(),
                     &review_tracking,
@@ -568,6 +668,90 @@ async fn run_guardian_review(
     }
 }
 
+/// Runs one Guardian review attempt and, for transient failures, one bounded retry.
+///
+/// Availability failures wait with full jitter before retrying with the normal
+/// deadline. Model timeouts retry immediately with a shorter deadline.
+/// Cancellation stops the retry without converting it into a denial.
+async fn run_guardian_review_session_with_retry(
+    session: Arc<Session>,
+    turn: Arc<TurnContext>,
+    request: GuardianApprovalRequest,
+    retry_reason: Option<String>,
+    schema: serde_json::Value,
+    external_cancel: Option<CancellationToken>,
+) -> (GuardianReviewOutcome, GuardianReviewAnalyticsResult) {
+    let (first_outcome, first_analytics_result) = Box::pin(run_guardian_review_session(
+        Arc::clone(&session),
+        Arc::clone(&turn),
+        request.clone(),
+        retry_reason.clone(),
+        schema.clone(),
+        GUARDIAN_REVIEW_TIMEOUT,
+        external_cancel.clone(),
+    ))
+    .await;
+
+    let GuardianReviewOutcome::Error(error) = &first_outcome else {
+        return (first_outcome, first_analytics_result);
+    };
+    let Some(retry_plan) = error.retry_plan() else {
+        return (first_outcome, first_analytics_result);
+    };
+    if external_cancel
+        .as_ref()
+        .is_some_and(CancellationToken::is_cancelled)
+    {
+        return (
+            GuardianReviewOutcome::Error(GuardianReviewError::Cancelled),
+            first_analytics_result,
+        );
+    }
+
+    session
+        .send_event(
+            turn.as_ref(),
+            EventMsg::GuardianWarning(WarningEvent {
+                message: retry_plan.warning.to_string(),
+            }),
+        )
+        .await;
+
+    if !retry_plan.max_delay.is_zero() {
+        let retry_delay = Duration::from_millis(
+            rand::rng().random_range(0..=retry_plan.max_delay.as_millis() as u64),
+        );
+        if let Some(external_cancel) = external_cancel.as_ref() {
+            tokio::select! {
+                () = tokio::time::sleep(retry_delay) => {}
+                () = external_cancel.cancelled() => {
+                    return (
+                        GuardianReviewOutcome::Error(GuardianReviewError::Cancelled),
+                        first_analytics_result,
+                    );
+                }
+            }
+        } else {
+            tokio::time::sleep(retry_delay).await;
+        }
+    }
+
+    let retry_reason = match retry_reason {
+        Some(retry_reason) => format!("{retry_reason}\n\n{}", error.retry_reason()),
+        None => error.retry_reason(),
+    };
+    run_guardian_review_session(
+        session,
+        turn,
+        request,
+        Some(retry_reason),
+        schema,
+        retry_plan.timeout,
+        external_cancel,
+    )
+    .await
+}
+
 /// Public entrypoint for approval requests that should be reviewed by guardian.
 pub(crate) async fn review_approval_request(
     session: &Arc<Session>,
@@ -663,6 +847,7 @@ pub(super) async fn run_guardian_review_session(
     request: GuardianApprovalRequest,
     retry_reason: Option<String>,
     schema: serde_json::Value,
+    review_timeout: Duration,
     external_cancel: Option<CancellationToken>,
 ) -> (GuardianReviewOutcome, GuardianReviewAnalyticsResult) {
     let network_proxy = session.services.network_proxy.load_full();
@@ -752,6 +937,7 @@ pub(super) async fn run_guardian_review_session(
                 reasoning_effort: guardian_reasoning_effort,
                 reasoning_summary: turn.reasoning_summary,
                 personality: turn.personality,
+                review_timeout,
                 external_cancel,
             }),
     )
@@ -825,5 +1011,39 @@ mod review_tests {
             session_error.failure_reason(),
             GuardianReviewFailureReason::SessionError
         ));
+    }
+
+    #[test]
+    fn guardian_review_retry_plans_match_failure_kind() {
+        assert_eq!(
+            GuardianReviewError::Timeout.retry_plan(),
+            Some(GuardianRetryPlan {
+                warning: GUARDIAN_TIMEOUT_RETRY_WARNING,
+                max_delay: Duration::ZERO,
+                timeout: GUARDIAN_TIMEOUT_RETRY_TIMEOUT,
+            })
+        );
+        assert_eq!(
+            GuardianReviewError::session(anyhow::anyhow!(
+                "503 service unavailable: reviewer capacity exhausted"
+            ))
+            .retry_plan(),
+            Some(GuardianRetryPlan {
+                warning: GUARDIAN_AVAILABILITY_RETRY_WARNING,
+                max_delay: GUARDIAN_RETRY_MAX_DELAY,
+                timeout: GUARDIAN_REVIEW_TIMEOUT,
+            })
+        );
+        assert_eq!(
+            GuardianReviewError::session(anyhow::anyhow!(
+                "invalid_request_error: malformed review prompt"
+            ))
+            .retry_plan(),
+            None
+        );
+        assert_eq!(
+            GuardianReviewError::parse(anyhow::anyhow!("bad JSON")).retry_plan(),
+            None
+        );
     }
 }
