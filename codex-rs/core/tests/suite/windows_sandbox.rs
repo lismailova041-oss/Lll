@@ -4,6 +4,8 @@ use codex_core::exec::ExecParams;
 use codex_core::exec::process_exec_tool_call;
 use codex_core::sandboxing::SandboxPermissions;
 use codex_core::windows_sandbox::sandbox_setup_is_complete;
+use codex_core::windows_sandbox::windows_sandbox_level_from_config;
+use codex_features::Feature;
 use codex_protocol::config_types::WindowsSandboxLevel;
 use codex_protocol::exec_output::ExecToolCallOutput;
 use codex_protocol::models::PermissionProfile;
@@ -14,7 +16,17 @@ use codex_protocol::permissions::FileSystemSandboxPolicy;
 use codex_protocol::permissions::FileSystemSpecialPath;
 use codex_protocol::permissions::NetworkSandboxPolicy;
 use core_test_support::PathExt;
+use core_test_support::managed_network_requirements_loader;
+use core_test_support::responses::ev_assistant_message;
+use core_test_support::responses::ev_completed;
+use core_test_support::responses::ev_function_call;
+use core_test_support::responses::ev_response_created;
+use core_test_support::responses::mount_sse_sequence;
+use core_test_support::responses::sse;
+use core_test_support::responses::start_mock_server;
+use core_test_support::test_codex::test_codex;
 use pretty_assertions::assert_eq;
+use serde_json::json;
 use serial_test::serial;
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -318,5 +330,123 @@ async fn windows_elevated_enforces_deny_read_and_protects_setup_marker() -> anyh
         sandbox_setup_is_complete(codex_home.path()),
         "setup should remain ready after the tamper attempt"
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial(codex_home)]
+async fn windows_unified_exec_managed_network_enforces_deny_read() -> anyhow::Result<()> {
+    let codex_home =
+        codex_home_for_windows_sandbox_test("windows-unified-exec-managed-network-codex-home")?;
+    let _codex_home_guard = EnvVarGuard::set("CODEX_HOME", codex_home.path().as_os_str());
+    stage_windows_sandbox_helpers()?;
+
+    let file_system_sandbox_policy = FileSystemSandboxPolicy::restricted(vec![
+        FileSystemSandboxEntry {
+            path: FileSystemPath::Special {
+                value: FileSystemSpecialPath::Root,
+            },
+            access: FileSystemAccessMode::Read,
+        },
+        FileSystemSandboxEntry {
+            path: FileSystemPath::Special {
+                value: FileSystemSpecialPath::project_roots(/*subpath*/ None),
+            },
+            access: FileSystemAccessMode::Write,
+        },
+        FileSystemSandboxEntry {
+            path: FileSystemPath::GlobPattern {
+                pattern: "**/*.env".to_string(),
+            },
+            access: FileSystemAccessMode::Deny,
+        },
+    ]);
+    let permission_profile = PermissionProfile::from_runtime_permissions(
+        &file_system_sandbox_policy,
+        NetworkSandboxPolicy::Enabled,
+    );
+    let permission_profile_for_config = permission_profile.clone();
+
+    let server = start_mock_server().await;
+    let mut builder = test_codex()
+        .with_cloud_config_bundle(managed_network_requirements_loader())
+        .with_config(move |config| {
+            config
+                .features
+                .enable(Feature::UnifiedExec)
+                .expect("test config should allow feature update");
+            config.set_windows_sandbox_enabled(true);
+            config.set_windows_elevated_sandbox_enabled(false);
+            config.workspace_roots = vec![config.cwd.clone()];
+            config
+                .permissions
+                .set_workspace_roots(config.workspace_roots.clone());
+            config
+                .permissions
+                .set_permission_profile(permission_profile_for_config)
+                .expect("set permission profile");
+        });
+    let test = builder.build(&server).await?;
+    assert!(
+        test.config.permissions.network.is_some(),
+        "expected managed network proxy config to be present"
+    );
+    assert_eq!(
+        windows_sandbox_level_from_config(&test.config),
+        WindowsSandboxLevel::RestrictedToken
+    );
+
+    let secret_path = test.config.cwd.join("secret.env");
+    let public_path = test.config.cwd.join("public.txt");
+    std::fs::write(&secret_path, "managed network secret\n")?;
+    std::fs::write(&public_path, "public ok\n")?;
+
+    let call_id = "windows-unified-exec-managed-network-deny-read";
+    let command = format!(
+        "if (Get-Content -LiteralPath '{}' -ErrorAction SilentlyContinue) {{ \
+         'SECRET-READ' }} else {{ 'SECRET-DENIED' }}; Get-Content -LiteralPath '{}'",
+        secret_path.display(),
+        public_path.display()
+    );
+    let args = json!({
+        "cmd": command,
+        "yield_time_ms": 10_000,
+    });
+    let mock = mount_sse_sequence(
+        &server,
+        vec![
+            sse(vec![
+                ev_response_created("resp-1"),
+                ev_function_call(call_id, "exec_command", &serde_json::to_string(&args)?),
+                ev_completed("resp-1"),
+            ]),
+            sse(vec![
+                ev_assistant_message("msg-1", "done"),
+                ev_completed("resp-2"),
+            ]),
+        ],
+    )
+    .await;
+
+    test.submit_turn_with_permission_profile("read the fixture files", permission_profile)
+        .await?;
+
+    let output = mock
+        .function_call_output_text(call_id)
+        .expect("function call output should contain text");
+
+    assert!(
+        output.contains("SECRET-DENIED"),
+        "deny-read should block the secret: {output}"
+    );
+    assert!(
+        !output.contains("SECRET-READ") && !output.contains("managed network secret"),
+        "denied file contents leaked into unified exec output: {output}"
+    );
+    assert!(
+        output.contains("public ok"),
+        "allowed reads should still work: {output}"
+    );
+
     Ok(())
 }
