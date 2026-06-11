@@ -250,12 +250,12 @@ async fn plugins_popup_snapshot_shows_all_marketplaces_and_sorts_installed_then_
     );
     assert!(
         plugins_test_popup_row_position(&popup, "Alpha Sync")
-            < plugins_test_popup_row_position(&popup, "Bravo Search")
+            < plugins_test_popup_row_position(&popup, "Starter")
+            && plugins_test_popup_row_position(&popup, "Starter")
+                < plugins_test_popup_row_position(&popup, "Bravo Search")
             && plugins_test_popup_row_position(&popup, "Bravo Search")
-                < plugins_test_popup_row_position(&popup, "Hidden Repo Plugin")
-            && plugins_test_popup_row_position(&popup, "Hidden Repo Plugin")
-                < plugins_test_popup_row_position(&popup, "Starter"),
-        "expected /plugins rows to sort installed plugins first, then alphabetically, got:\n{popup}"
+                < plugins_test_popup_row_position(&popup, "Hidden Repo Plugin"),
+        "expected /plugins rows to sort installed and default plugins first, then alphabetically, got:\n{popup}"
     );
 }
 
@@ -911,8 +911,10 @@ async fn plugins_popup_admin_disabled_installed_plugin_has_no_toggle_hint() {
 
     let popup = render_bottom_popup(&chat, /*width*/ 120);
     assert!(
-        popup.contains("Disabled by admin")
+        popup.contains("[!] Admin Blocked")
+            && popup.contains("Disabled")
             && popup.contains("Press Enter to view plugin details.")
+            && !popup.contains("Disabled by admin")
             && !popup.contains("Space to disable"),
         "expected admin-disabled installed row to omit toggle hint, got:\n{popup}"
     );
