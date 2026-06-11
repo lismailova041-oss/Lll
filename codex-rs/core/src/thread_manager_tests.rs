@@ -7,6 +7,7 @@ use crate::session::session::SessionSettingsUpdate;
 use crate::session::tests::make_session_and_context;
 use crate::tasks::InterruptedTurnHistoryMarker;
 use crate::tasks::interrupted_turn_history_marker;
+use crate::thread_rollout_truncation::materialize_rollout_items_for_replay;
 use codex_extension_api::empty_extension_registry;
 use codex_models_manager::manager::RefreshStrategy;
 use codex_protocol::models::ContentItem;
@@ -131,6 +132,46 @@ fn truncates_before_requested_user_message() {
         serde_json::to_value(truncated2.get_rollout_items()).unwrap(),
         serde_json::to_value(initial2).unwrap()
     );
+}
+
+#[test]
+fn segmented_mid_turn_snapshot_keeps_global_fork_boundary() {
+    let source_items = vec![
+        RolloutItem::RolloutReference(RolloutReferenceItem {
+            rollout_path: PathBuf::from("previous-segment.jsonl"),
+            thread_id: None,
+            rollout_timestamp: None,
+            segment_id: None,
+            max_depth: DEFAULT_ROLLOUT_REFERENCE_DEPTH,
+            nth_user_message: None,
+            compacted_replacement_history_filter_texts: None,
+        }),
+        RolloutItem::ResponseItem(user_msg("current partial turn")),
+    ];
+    let snapshot_state = SnapshotTurnState {
+        ends_mid_turn: true,
+        active_turn_id: None,
+        active_turn_start_index: Some(1),
+    };
+
+    let history = rollout_reference_history_for_snapshot(
+        ForkSnapshot::TruncateBeforeNthUserMessage(1),
+        PathBuf::from("current-segment.jsonl"),
+        &source_items,
+        &snapshot_state,
+        InterruptedTurnHistoryMarker::Disabled,
+    )
+    .expect("fork boundary in a referenced segment should remain reference-backed");
+
+    assert!(matches!(
+        history,
+        InitialHistory::Forked(items)
+            if items.iter().any(|item| matches!(
+                item,
+                RolloutItem::RolloutReference(reference)
+                    if reference.nth_user_message == Some(1)
+            ))
+    ));
 }
 
 #[test]
@@ -1468,8 +1509,17 @@ async fn interrupted_fork_snapshot_uses_persisted_mid_turn_history_without_live_
     let reforked_history = RolloutRecorder::get_rollout_history(&reforked_path)
         .await
         .expect("read re-forked rollout history");
-    let reforked_rollout_items: Vec<_> = reforked_history
-        .get_rollout_items()
+    let reforked_raw_items = reforked_history.get_rollout_items();
+    assert!(
+        !reforked_raw_items
+            .iter()
+            .any(|item| matches!(item, RolloutItem::RolloutReference(_))),
+        "forks should copy history while session segmentation is disabled"
+    );
+    let materialized_reforked_items =
+        materialize_rollout_items_for_replay(config.codex_home.as_path(), &reforked_raw_items)
+            .await;
+    let reforked_rollout_items: Vec<_> = materialized_reforked_items
         .into_iter()
         .filter(|item| !matches!(item, RolloutItem::SessionMeta(_)))
         .collect();
