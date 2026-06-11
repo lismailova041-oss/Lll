@@ -44,6 +44,8 @@ mod exec_policy;
 #[cfg(test)]
 mod git_info_tests;
 mod guardian;
+#[doc(hidden)]
+pub mod guardian_eval;
 mod hook_runtime;
 mod image_preparation;
 mod installation_id;

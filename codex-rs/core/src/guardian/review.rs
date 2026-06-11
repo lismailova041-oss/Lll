@@ -62,7 +62,7 @@ const GUARDIAN_TIMEOUT_INSTRUCTIONS: &str = concat!(
     "You may retry once, or ask the user for guidance or explicit approval.",
 );
 
-const GUARDIAN_REVIEW_MAX_ATTEMPTS: i64 = 3;
+pub(crate) const GUARDIAN_REVIEW_MAX_ATTEMPTS: i64 = 3;
 
 pub(crate) fn new_guardian_review_id() -> String {
     uuid::Uuid::new_v4().to_string()
@@ -94,13 +94,13 @@ pub(crate) fn guardian_timeout_message() -> String {
 }
 
 #[derive(Debug)]
-pub(super) enum GuardianReviewOutcome {
+pub(crate) enum GuardianReviewOutcome {
     Completed(GuardianAssessment),
     Error(GuardianReviewError),
 }
 
 #[derive(Debug)]
-pub(super) enum GuardianReviewError {
+pub(crate) enum GuardianReviewError {
     PromptBuild {
         message: String,
     },
@@ -832,7 +832,7 @@ async fn run_guardian_review_session_before_deadline(
     }
 }
 
-pub(super) async fn run_guardian_review_session_with_retry(
+pub(crate) async fn run_guardian_review_session_with_retry(
     session: Arc<Session>,
     turn: Arc<TurnContext>,
     request: GuardianApprovalRequest,
