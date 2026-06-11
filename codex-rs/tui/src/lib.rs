@@ -7,7 +7,8 @@ use crate::legacy_core::check_execpolicy_for_warnings;
 use crate::legacy_core::config::Config;
 use crate::legacy_core::config::ConfigBuilder;
 use crate::legacy_core::config::ConfigOverrides;
-use crate::legacy_core::config::load_config_as_toml_with_cli_and_load_options;
+use crate::legacy_core::config::load_config_toml_and_requirements_with_cli_and_load_options;
+use crate::legacy_core::config::resolve_bootstrap_system_proxy_config;
 use crate::legacy_core::config::resolve_oss_provider;
 use crate::legacy_core::config::resolve_profile_v2_config_path;
 use crate::legacy_core::format_exec_policy_error_with_source;
@@ -36,7 +37,7 @@ use codex_app_server_protocol::ThreadListCwdFilter;
 use codex_app_server_protocol::ThreadListParams;
 use codex_app_server_protocol::ThreadSortKey as AppServerThreadSortKey;
 use codex_app_server_protocol::ThreadSourceKind;
-use codex_cloud_config::cloud_config_bundle_loader_for_storage;
+use codex_cloud_config::cloud_config_bundle_loader_for_storage_with_auth_route_config;
 use codex_config::CloudConfigBundleLoader;
 use codex_config::ConfigLoadError;
 use codex_config::LoaderOverrides;
@@ -44,9 +45,11 @@ use codex_config::format_config_error_with_source;
 use codex_exec_server::EnvironmentManager;
 use codex_exec_server::ExecServerRuntimePaths;
 use codex_login::AuthConfig;
+use codex_login::auth_route_config_from_system_proxy_config;
+use codex_login::bootstrap_auth_route_config_from_system_proxy_config;
 use codex_login::default_client::originator;
 use codex_login::default_client::set_default_client_residency_requirement;
-use codex_login::enforce_login_restrictions;
+use codex_login::enforce_login_restrictions_with_auth_route_config;
 use codex_protocol::ThreadId;
 use codex_protocol::config_types::AltScreenMode;
 use codex_protocol::config_types::SandboxMode;
@@ -1009,7 +1012,7 @@ pub async fn run_main(
         loader_overrides.user_config_profile = Some(profile_v2.clone());
     }
 
-    let bootstrap_config_toml = load_config_toml_or_exit(
+    let (bootstrap_config_toml, bootstrap_requirements) = load_config_toml_or_exit(
         &codex_home,
         config_cwd.as_ref(),
         cli_kv_overrides.clone(),
@@ -1023,13 +1026,20 @@ pub async fn run_main(
         .chatgpt_base_url
         .clone()
         .unwrap_or_else(|| "https://chatgpt.com/backend-api/".to_string());
-    let cloud_config_bundle = cloud_config_bundle_loader_for_storage(
+    let system_proxy_config = resolve_bootstrap_system_proxy_config(
+        &bootstrap_config_toml,
+        bootstrap_requirements.feature_requirements.as_ref(),
+    )?;
+    let auth_route_config =
+        bootstrap_auth_route_config_from_system_proxy_config(system_proxy_config.as_ref());
+    let cloud_config_bundle = cloud_config_bundle_loader_for_storage_with_auth_route_config(
         codex_home.to_path_buf(),
         /*enable_codex_api_key_env*/ false,
         bootstrap_config_toml
             .cli_auth_credentials_store
             .unwrap_or_default(),
         chatgpt_base_url,
+        auth_route_config,
     )
     .await;
 
@@ -1046,7 +1056,7 @@ pub async fn run_main(
             // The first load intentionally skips cloud config so we can read
             // auth/base-url settings needed to fetch the bundle. If OSS mode
             // needs a default provider from config, reload with the bundle.
-            config_toml_with_cloud_config = load_config_toml_or_exit(
+            let (reloaded_config_toml, _) = load_config_toml_or_exit(
                 &codex_home,
                 config_cwd.as_ref(),
                 cli_kv_overrides.clone(),
@@ -1055,6 +1065,7 @@ pub async fn run_main(
                 cloud_config_bundle.clone(),
             )
             .await;
+            config_toml_with_cloud_config = reloaded_config_toml;
             &config_toml_with_cloud_config
         } else {
             &bootstrap_config_toml
@@ -1219,14 +1230,21 @@ pub async fn run_main(
     }
 
     if !app_server_target.uses_remote_workspace() {
+        let auth_route_config = config
+            .system_proxy
+            .as_ref()
+            .map(auth_route_config_from_system_proxy_config);
         #[allow(clippy::print_stderr)]
-        if let Err(err) = enforce_login_restrictions(&AuthConfig {
-            codex_home: config.codex_home.to_path_buf(),
-            auth_credentials_store_mode: config.cli_auth_credentials_store_mode,
-            forced_login_method: config.forced_login_method,
-            forced_chatgpt_workspace_id: config.forced_chatgpt_workspace_id.clone(),
-            chatgpt_base_url: Some(config.chatgpt_base_url.clone()),
-        })
+        if let Err(err) = enforce_login_restrictions_with_auth_route_config(
+            &AuthConfig {
+                codex_home: config.codex_home.to_path_buf(),
+                auth_credentials_store_mode: config.cli_auth_credentials_store_mode,
+                forced_login_method: config.forced_login_method,
+                forced_chatgpt_workspace_id: config.forced_chatgpt_workspace_id.clone(),
+                chatgpt_base_url: Some(config.chatgpt_base_url.clone()),
+            },
+            auth_route_config.as_ref(),
+        )
         .await
         {
             eprintln!("{err}");
@@ -1487,11 +1505,15 @@ async fn run_ratatui_app(
         // and rebuild config. This avoids missing newly available cloud-managed policy due to login
         // status detection edge cases.
         if show_login_screen && !uses_remote_workspace {
-            cloud_config_bundle = cloud_config_bundle_loader_for_storage(
+            let auth_route_config = bootstrap_auth_route_config_from_system_proxy_config(
+                initial_config.system_proxy.as_ref(),
+            );
+            cloud_config_bundle = cloud_config_bundle_loader_for_storage_with_auth_route_config(
                 initial_config.codex_home.to_path_buf(),
                 /*enable_codex_api_key_env*/ false,
                 initial_config.cli_auth_credentials_store_mode,
                 initial_config.chatgpt_base_url.clone(),
+                auth_route_config,
             )
             .await;
         }
@@ -1996,8 +2018,11 @@ async fn load_config_toml_or_exit(
     loader_overrides: LoaderOverrides,
     strict_config: bool,
     cloud_config_bundle: CloudConfigBundleLoader,
-) -> codex_config::config_toml::ConfigToml {
-    match load_config_as_toml_with_cli_and_load_options(
+) -> (
+    codex_config::config_toml::ConfigToml,
+    codex_config::ConfigRequirements,
+) {
+    match load_config_toml_and_requirements_with_cli_and_load_options(
         codex_home,
         cwd,
         cli_kv_overrides,
@@ -2009,7 +2034,7 @@ async fn load_config_toml_or_exit(
     )
     .await
     {
-        Ok(config_toml) => config_toml,
+        Ok(config_toml_and_requirements) => config_toml_and_requirements,
         Err(err) => {
             let config_error = err
                 .get_ref()
