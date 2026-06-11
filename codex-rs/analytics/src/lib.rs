@@ -3,6 +3,7 @@ mod client;
 mod events;
 mod facts;
 mod reducer;
+mod sinks;
 
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
@@ -51,6 +52,9 @@ pub use facts::TurnSteerRequestError;
 pub use facts::TurnSteerResult;
 pub use facts::TurnTokenUsageFact;
 pub use facts::build_track_events_context;
+pub use sinks::LOCAL_ANALYTICS_SCHEMA_VERSION;
+pub use sinks::LocalAnalyticsRecord;
+pub use sinks::LocalAnalyticsRecordType;
 
 #[cfg(test)]
 mod analytics_client_tests;

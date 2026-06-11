@@ -1,13 +1,10 @@
 use super::AnalyticsEventsClient;
 use super::AnalyticsEventsQueue;
-use super::track_event_request_batches;
-use crate::events::CodexAcceptedLineFingerprintsEventParams;
-use crate::events::CodexAcceptedLineFingerprintsEventRequest;
-use crate::events::SkillInvocationEventParams;
-use crate::events::SkillInvocationEventRequest;
-use crate::events::TrackEventRequest;
+use crate::LocalAnalyticsRecord;
 use crate::facts::AnalyticsFact;
 use crate::facts::InvocationType;
+use crate::facts::SkillInvocation;
+use crate::facts::TrackEventsContext;
 use codex_app_server_protocol::ApprovalsReviewer as AppServerApprovalsReviewer;
 use codex_app_server_protocol::AskForApproval as AppServerAskForApproval;
 use codex_app_server_protocol::ClientRequest;
@@ -28,51 +25,22 @@ use codex_app_server_protocol::TurnStartResponse;
 use codex_app_server_protocol::TurnStatus as AppServerTurnStatus;
 use codex_app_server_protocol::TurnSteerParams;
 use codex_app_server_protocol::TurnSteerResponse;
+use codex_login::AuthManager;
+use codex_login::CodexAuth;
+use codex_protocol::protocol::SkillScope;
 use codex_utils_absolute_path::test_support::PathBufExt;
 use codex_utils_absolute_path::test_support::test_path_buf;
 use std::collections::HashSet;
+use std::fs;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TryRecvError;
 
-fn sample_accepted_line_fingerprint_event(thread_id: &str) -> TrackEventRequest {
-    TrackEventRequest::AcceptedLineFingerprints(Box::new(
-        CodexAcceptedLineFingerprintsEventRequest {
-            event_type: "codex_accepted_line_fingerprints",
-            event_params: CodexAcceptedLineFingerprintsEventParams {
-                event_type: "codex.accepted_line_fingerprints",
-                turn_id: "turn-1".to_string(),
-                thread_id: thread_id.to_string(),
-                product_surface: Some("codex".to_string()),
-                model_slug: Some("gpt-5.1-codex".to_string()),
-                completed_at: 1,
-                repo_hash: None,
-                accepted_added_lines: 1,
-                accepted_deleted_lines: 0,
-                line_fingerprints: Vec::new(),
-            },
-        },
-    ))
-}
-
-fn sample_regular_track_event(thread_id: &str) -> TrackEventRequest {
-    TrackEventRequest::SkillInvocation(SkillInvocationEventRequest {
-        event_type: "skill_invocation",
-        skill_id: format!("skill-{thread_id}"),
-        skill_name: "doc".to_string(),
-        event_params: SkillInvocationEventParams {
-            product_client_id: None,
-            skill_scope: None,
-            plugin_id: None,
-            repo_url: None,
-            thread_id: Some(thread_id.to_string()),
-            turn_id: Some("turn-1".to_string()),
-            invoke_type: Some(InvocationType::Explicit),
-            model_slug: Some("gpt-5.1-codex".to_string()),
-        },
-    })
-}
+static NEXT_TEST_PATH_ID: AtomicU64 = AtomicU64::new(0);
 
 fn client_with_receiver() -> (AnalyticsEventsClient, mpsc::Receiver<AnalyticsFact>) {
     let (sender, receiver) = mpsc::channel(8);
@@ -217,6 +185,38 @@ fn sample_turn_steer_response() -> ClientResponsePayload {
     })
 }
 
+#[tokio::test]
+async fn local_sink_reduces_events_when_backend_analytics_are_disabled() {
+    let path = test_sink_path("backend-disabled");
+    let client = AnalyticsEventsClient::new_with_local_sink_path(
+        AuthManager::from_auth_for_testing(CodexAuth::from_api_key("test")),
+        "https://example.invalid".to_string(),
+        /*analytics_enabled*/ Some(false),
+        Some(path.clone()),
+    );
+
+    assert!(client.queue.is_some());
+    client.track_skill_invocations(
+        TrackEventsContext {
+            model_slug: "gpt-5.1-codex".to_string(),
+            thread_id: "thread-1".to_string(),
+            turn_id: "turn-1".to_string(),
+        },
+        vec![SkillInvocation {
+            skill_name: "doc".to_string(),
+            skill_scope: SkillScope::User,
+            skill_path: test_path_buf("/tmp/skills/doc/SKILL.md"),
+            plugin_id: None,
+            invocation_type: InvocationType::Explicit,
+        }],
+    );
+
+    let records = wait_for_local_records(&path, 1).await;
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].payload["event_type"], "skill_invocation");
+    assert_eq!(records[0].thread_id.as_deref(), Some("thread-1"));
+}
+
 #[test]
 fn track_request_only_enqueues_analytics_relevant_requests() {
     let (client, mut receiver) = client_with_receiver();
@@ -267,22 +267,28 @@ fn track_response_only_enqueues_analytics_relevant_responses() {
     assert!(matches!(receiver.try_recv(), Err(TryRecvError::Empty)));
 }
 
-#[test]
-fn track_event_request_batches_only_isolates_accepted_line_fingerprint_events() {
-    let batches = track_event_request_batches(vec![
-        sample_regular_track_event("thread-1"),
-        sample_regular_track_event("thread-2"),
-        sample_accepted_line_fingerprint_event("thread-3"),
-        sample_accepted_line_fingerprint_event("thread-4"),
-        sample_regular_track_event("thread-5"),
-        sample_regular_track_event("thread-6"),
-    ]);
+async fn wait_for_local_records(path: &PathBuf, min_records: usize) -> Vec<LocalAnalyticsRecord> {
+    for _ in 0..100 {
+        if let Ok(contents) = fs::read_to_string(path) {
+            let records = contents
+                .lines()
+                .map(|line| serde_json::from_str::<LocalAnalyticsRecord>(line).expect("record"))
+                .collect::<Vec<_>>();
+            if records.len() >= min_records {
+                return records;
+            }
+        }
+        tokio::task::yield_now().await;
+    }
 
-    assert_eq!(batches.len(), 4);
-    assert_eq!(batches[0].len(), 2);
-    assert_eq!(batches[1].len(), 1);
-    assert_eq!(batches[2].len(), 1);
-    assert_eq!(batches[3].len(), 2);
-    assert!(batches[1][0].should_send_in_isolated_request());
-    assert!(batches[2][0].should_send_in_isolated_request());
+    panic!("timed out waiting for {min_records} local analytics records");
+}
+
+fn test_sink_path(label: &str) -> PathBuf {
+    let id = NEXT_TEST_PATH_ID.fetch_add(1, Ordering::Relaxed);
+    let process_id = std::process::id();
+    let dir =
+        std::env::temp_dir().join(format!("codex-analytics-client-{process_id}-{label}-{id}"));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir.join("events.jsonl")
 }
