@@ -259,7 +259,10 @@ async fn flush_answer_stream_keeps_default_reflow_for_plain_text_tail() {
         cwd.as_path(),
         HistoryRenderMode::Rich,
     );
-    assert!(controller.push("plain response line\n"));
+    assert!(
+        !controller.push("plain response line\n"),
+        "short prose should stay in the ordinary mutable tail until finalization",
+    );
     chat.stream_controller = Some(controller);
 
     while rx.try_recv().is_ok() {}
@@ -1404,6 +1407,197 @@ async fn streaming_final_answer_keeps_task_running_state() {
         other => panic!("expected Op::Interrupt, got {other:?}"),
     }
     assert!(!chat.bottom_pane.quit_shortcut_hint_visible());
+}
+
+#[tokio::test]
+async fn finalize_turn_persists_held_stream_tail() {
+    let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+
+    chat.on_task_started();
+    chat.on_agent_message_delta("prefix already emitted\n".to_string());
+    chat.on_agent_message_delta("tail remains visible\n".to_string());
+    chat.on_commit_tick();
+    drain_insert_history(&mut rx);
+
+    let active_before = chat
+        .transcript
+        .active_cell
+        .as_ref()
+        .map(|cell| lines_to_single_string(&cell.display_lines(/*width*/ 80)))
+        .unwrap_or_default();
+    assert!(
+        active_before.contains("tail remains visible"),
+        "expected held tail before termination, got {active_before:?}",
+    );
+
+    chat.finalize_turn();
+
+    let inserted = drain_insert_history(&mut rx);
+    let rendered = inserted
+        .iter()
+        .map(|cell| lines_to_single_string(cell))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        rendered.contains("tail remains visible"),
+        "expected held tail to be persisted on termination, got {rendered:?}",
+    );
+    assert!(chat.transcript.active_cell.is_none());
+    assert!(chat.stream_controller.is_none());
+}
+
+#[tokio::test]
+async fn finalize_turn_persists_held_plan_stream_tail() {
+    let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    let cwd = chat.config.cwd.to_path_buf();
+
+    let mut controller = crate::streaming::controller::PlanStreamController::new(
+        Some(/*width*/ 80),
+        cwd.as_path(),
+        HistoryRenderMode::Rich,
+    );
+    controller.push("1. prefix already emitted\n");
+    controller.push("tail remains visible\n");
+    let (_cell, idle) = controller.on_commit_tick_batch(/*max_lines*/ usize::MAX);
+    assert!(idle, "stable plan prefix should drain before termination");
+    assert!(
+        controller.has_live_tail(),
+        "expected plan tail to remain mutable before termination",
+    );
+    chat.plan_stream_controller = Some(controller);
+
+    while rx.try_recv().is_ok() {}
+
+    chat.finalize_turn();
+
+    let mut consolidated_plan = String::new();
+    while let Ok(event) = rx.try_recv() {
+        if let AppEvent::ConsolidateProposedPlan(source) = event {
+            consolidated_plan = source;
+        }
+    }
+    assert!(
+        consolidated_plan.contains("tail remains visible"),
+        "expected held plan tail to be persisted on termination, got {consolidated_plan:?}",
+    );
+    assert!(chat.plan_stream_controller.is_none());
+}
+
+#[tokio::test]
+async fn finalize_turn_persists_structural_plan_tail_as_history_cell() {
+    let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    let cwd = chat.config.cwd.to_path_buf();
+
+    let mut controller = crate::streaming::controller::PlanStreamController::new(
+        Some(/*width*/ 80),
+        cwd.as_path(),
+        HistoryRenderMode::Rich,
+    );
+    controller.push("| Step | Owner |\n");
+    controller.push("| --- | --- |\n");
+    controller.push("| Preserve held table tail | Agent |\n");
+    assert!(
+        controller.requires_final_scrollback_reflow(),
+        "expected table plan tail to require consolidation reflow",
+    );
+    chat.plan_stream_controller = Some(controller);
+
+    while rx.try_recv().is_ok() {}
+
+    chat.finalize_turn();
+
+    let inserted = drain_insert_history(&mut rx);
+    let rendered = inserted
+        .iter()
+        .map(|cell| lines_to_single_string(cell))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        rendered.contains("Preserve held table tail"),
+        "expected structural plan tail to be persisted directly, got {rendered:?}",
+    );
+    assert!(chat.plan_stream_controller.is_none());
+}
+
+#[tokio::test]
+async fn interrupted_stream_tail_is_not_persisted_on_finalize_turn() {
+    let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+
+    chat.on_task_started();
+    chat.on_agent_message_delta("prefix already emitted\n".to_string());
+    chat.on_agent_message_delta("preview tail should be dropped\n".to_string());
+    chat.on_commit_tick();
+    drain_insert_history(&mut rx);
+
+    let active_before = chat
+        .transcript
+        .active_cell
+        .as_ref()
+        .map(|cell| lines_to_single_string(&cell.display_lines(/*width*/ 80)))
+        .unwrap_or_default();
+    assert!(
+        active_before.contains("preview tail should be dropped"),
+        "expected preview tail before interrupt, got {active_before:?}",
+    );
+
+    chat.handle_key_event(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    match op_rx.try_recv() {
+        Ok(Op::Interrupt { .. }) => {}
+        other => panic!("expected Op::Interrupt, got {other:?}"),
+    }
+
+    chat.finalize_turn();
+
+    let inserted = drain_insert_history(&mut rx);
+    let rendered = inserted
+        .iter()
+        .map(|cell| lines_to_single_string(cell))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !rendered.contains("preview tail should be dropped"),
+        "interrupted preview tail should not be persisted, got {rendered:?}",
+    );
+    assert!(chat.stream_controller.is_none());
+}
+
+#[tokio::test]
+async fn raw_output_toggle_refreshes_active_stream_tail() {
+    let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+
+    chat.on_task_started();
+    chat.on_agent_message_delta("prefix already emitted\n".to_string());
+    chat.on_agent_message_delta("**tail remains visible**\n".to_string());
+    chat.on_commit_tick();
+
+    let rich_tail = chat
+        .transcript
+        .active_cell
+        .as_ref()
+        .map(|cell| lines_to_single_string(&cell.display_lines(/*width*/ 80)))
+        .unwrap_or_default();
+    assert!(
+        rich_tail.contains("tail remains visible"),
+        "expected rich tail before toggle, got {rich_tail:?}",
+    );
+    assert!(
+        !rich_tail.contains("**tail remains visible**"),
+        "expected rich tail to render markdown before toggle, got {rich_tail:?}",
+    );
+
+    chat.set_raw_output_mode(/*enabled*/ true);
+
+    let raw_tail = chat
+        .transcript
+        .active_cell
+        .as_ref()
+        .map(|cell| lines_to_single_string(&cell.display_lines(/*width*/ 80)))
+        .unwrap_or_default();
+    assert!(
+        raw_tail.contains("**tail remains visible**"),
+        "expected active tail to refresh after raw toggle, got {raw_tail:?}",
+    );
+    insta::assert_snapshot!(raw_tail);
 }
 
 #[tokio::test]

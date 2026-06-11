@@ -42,14 +42,17 @@ use crate::history_cell::{self};
 use crate::markdown::render_markdown_agent_with_links_and_cwd;
 use crate::style::proposed_plan_style;
 use crate::terminal_hyperlinks::HyperlinkLine;
+use crate::terminal_hyperlinks::TerminalHyperlink;
 use crate::terminal_hyperlinks::plain_hyperlink_lines;
 use crate::terminal_hyperlinks::prefix_hyperlink_lines;
 use ratatui::prelude::Stylize;
 use ratatui::text::Line;
+use ratatui::text::Span;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
 use std::time::Instant;
+use unicode_width::UnicodeWidthStr;
 
 use super::StreamState;
 use super::table_holdback::TableHoldbackScanner;
@@ -89,6 +92,19 @@ struct StreamCore {
     stable_prefix_len_cache: Option<StablePrefixLenCache>,
     /// Incremental holdback scanner state for append-only source updates.
     holdback_scanner: TableHoldbackScanner,
+    /// Number of queued lines that preserve an old render's un-emitted suffix.
+    synthetic_queue_remaining: usize,
+    /// Rendered-line index to use once the synthetic suffix has drained.
+    synthetic_queue_target_emitted_len: Option<usize>,
+    /// Source-line prefix already visible when a synthetic queue is rebuilt.
+    synthetic_queue_partial: Option<PartialSourceLine>,
+    /// Number of source lines to keep mutable even when no structural holdback is active.
+    ///
+    /// CommonMark can reinterpret the newest block after the next line arrives. For example, a
+    /// paragraph after a fenced code block inside a list can shift when the following blank/list
+    /// marker is parsed. Holding a small source suffix keeps that boundary out of scrollback until
+    /// it is stable.
+    default_tail_lines: usize,
 }
 
 struct StablePrefixLenCache {
@@ -103,8 +119,20 @@ struct StablePrefixLenCache {
     stable_prefix_len: usize,
 }
 
+#[derive(Clone)]
+struct PartialSourceLine {
+    source_start: usize,
+    source_end: usize,
+    emitted_prefix: Vec<HyperlinkLine>,
+}
+
 impl StreamCore {
-    fn new(width: Option<usize>, cwd: &Path, render_mode: HistoryRenderMode) -> Self {
+    fn new(
+        width: Option<usize>,
+        cwd: &Path,
+        render_mode: HistoryRenderMode,
+        default_tail_lines: usize,
+    ) -> Self {
         Self {
             state: StreamState::new(width, cwd),
             width,
@@ -116,6 +144,10 @@ impl StreamCore {
             render_mode,
             stable_prefix_len_cache: None,
             holdback_scanner: TableHoldbackScanner::new(),
+            synthetic_queue_remaining: 0,
+            synthetic_queue_target_emitted_len: None,
+            synthetic_queue_partial: None,
+            default_tail_lines,
         }
     }
 
@@ -136,8 +168,11 @@ impl StreamCore {
         if delta.contains('\n')
             && let Some(committed_source) = self.state.collector.commit_complete_source()
         {
+            let previous_source_len = self.raw_source.len();
+            let previous_rendered_len = self.rendered_lines.len();
             self.raw_source.push_str(&committed_source);
             self.holdback_scanner.push_source_chunk(&committed_source);
+            self.cache_default_tail_prefix_after_append(previous_source_len, previous_rendered_len);
             self.recompute_streaming_render();
             enqueued = self.sync_stable_queue();
         }
@@ -152,23 +187,37 @@ impl StreamCore {
     /// consolidation, so callers that skip `reset()` can accidentally replay a
     /// finished stream into the next answer.
     fn finalize_remaining(&mut self) -> Vec<HyperlinkLine> {
+        let mut remaining = self.state.drain_n(/*max_lines*/ usize::MAX);
+        self.account_emitted_step(&remaining);
         let remainder_source = self.state.collector.finalize_and_drain_source();
         if !remainder_source.is_empty() {
             self.raw_source.push_str(&remainder_source);
             self.holdback_scanner.push_source_chunk(&remainder_source);
         }
         let rendered = self.render_source(&self.raw_source);
-        if self.emitted_stable_len >= rendered.len() {
-            Vec::new()
-        } else {
-            rendered[self.emitted_stable_len..].to_vec()
+        self.rendered_lines = rendered;
+        if let Some(partial_line) = self.synthetic_queue_partial.take() {
+            let source_line_start_len =
+                self.rendered_len_for_source_boundary(partial_line.source_start);
+            let source_line_end_len =
+                self.rendered_len_for_source_boundary(partial_line.source_end);
+            remaining.extend(trim_rendered_prefix(
+                self.rendered_lines[source_line_start_len..source_line_end_len].to_vec(),
+                &partial_line.emitted_prefix,
+            ));
+            if source_line_end_len < self.rendered_lines.len() {
+                remaining.extend(self.rendered_lines[source_line_end_len..].to_vec());
+            }
+        } else if self.emitted_stable_len < self.rendered_lines.len() {
+            remaining.extend(self.rendered_lines[self.emitted_stable_len..].to_vec());
         }
+        remaining
     }
 
     /// Step animation: dequeue one line, update the emitted count.
     fn tick(&mut self) -> Vec<HyperlinkLine> {
         let step = self.state.step();
-        self.emitted_stable_len += step.len();
+        self.account_emitted_step(&step);
         step
     }
 
@@ -181,7 +230,7 @@ impl StreamCore {
         if step.is_empty() {
             return step;
         }
-        self.emitted_stable_len += step.len();
+        self.account_emitted_step(&step);
         step
     }
 
@@ -216,6 +265,7 @@ impl StreamCore {
         self.rendered_lines[start..].to_vec()
     }
 
+    #[cfg(test)]
     #[inline]
     fn has_tail(&self) -> bool {
         self.enqueued_stable_len < self.rendered_lines.len()
@@ -235,7 +285,19 @@ impl StreamCore {
             return;
         }
         let had_pending_queue = self.state.queued_len() > 0;
-        let had_live_tail = self.has_tail();
+        let had_structural_tail = self.requires_final_scrollback_reflow();
+        let partial_line = if had_pending_queue {
+            self.synthetic_queue_partial
+                .clone()
+                .or_else(|| self.partial_source_line_after_rendered_len(self.emitted_stable_len))
+        } else {
+            None
+        };
+        let partial_queue_len = partial_line
+            .as_ref()
+            .map(|partial_line| self.partial_source_line_queue_len(partial_line));
+        let emitted_source_boundary =
+            self.source_boundary_after_rendered_len(self.emitted_stable_len);
         self.width = width;
         self.state.collector.set_width(width);
         if self.raw_source.is_empty() {
@@ -243,22 +305,28 @@ impl StreamCore {
         }
 
         self.recompute_streaming_render();
-        self.emitted_stable_len = self.emitted_stable_len.min(self.rendered_lines.len());
-        if had_pending_queue
-            && self.emitted_stable_len == self.rendered_lines.len()
-            && self.emitted_stable_len > 0
-        {
-            // If wrapped remainder compresses into fewer lines at the new width,
-            // keep at least one line un-emitted so pre-resize pending content is
-            // not skipped permanently.
-            self.emitted_stable_len -= 1;
+        if let Some((partial_line, partial_queue_len)) = partial_line.zip(partial_queue_len) {
+            self.preserve_partial_source_line_queue(partial_line, partial_queue_len);
+            return;
         }
-        self.state.clear_queue();
-        if self.emitted_stable_len > 0 && !had_pending_queue && !had_live_tail {
+        self.emitted_stable_len = self.rendered_len_for_source_boundary(emitted_source_boundary);
+        let target_stable_len = self.compute_target_stable_len();
+        if had_pending_queue
+            && self.emitted_stable_len >= target_stable_len
+            && target_stable_len > 0
+        {
+            self.emitted_stable_len = target_stable_len;
+        }
+        self.clear_stable_queue();
+        if self.emitted_stable_len > 0 && !had_pending_queue && !had_structural_tail {
             // Avoid replaying already-emitted content after resize when no
             // stable lines were waiting in the queue and there was no mutable
-            // tail to preserve.
-            self.enqueued_stable_len = self.rendered_lines.len();
+            // structural tail to preserve. Use the unfloored stable boundary so
+            // ordinary source-line tails are remapped to the new render suffix
+            // and stay mutable even if the stable prefix compressed.
+            let target_stable_len = self.stable_len_before_emitted_floor();
+            self.emitted_stable_len = target_stable_len;
+            self.enqueued_stable_len = target_stable_len;
             return;
         }
         self.rebuild_stable_queue_from_render();
@@ -273,6 +341,7 @@ impl StreamCore {
         self.emitted_stable_len = 0;
         self.stable_prefix_len_cache = None;
         self.holdback_scanner.reset();
+        self.clear_synthetic_queue_accounting();
     }
 
     fn render_source(&self, source: &str) -> Vec<HyperlinkLine> {
@@ -290,41 +359,73 @@ impl StreamCore {
         self.rendered_lines = self.render_source(&self.raw_source);
     }
 
-    fn set_render_mode(&mut self, render_mode: HistoryRenderMode) {
+    fn set_render_mode(&mut self, render_mode: HistoryRenderMode) -> bool {
         if self.render_mode == render_mode {
-            return;
+            return false;
         }
 
         let had_pending_queue = self.state.queued_len() > 0;
-        let had_live_tail = self.has_tail();
+        let had_structural_tail = self.requires_final_scrollback_reflow();
+        let partial_line = if had_pending_queue {
+            self.synthetic_queue_partial
+                .clone()
+                .or_else(|| self.partial_source_line_after_rendered_len(self.emitted_stable_len))
+        } else {
+            None
+        };
+        let partial_queue_len = partial_line
+            .as_ref()
+            .map(|partial_line| self.partial_source_line_queue_len(partial_line));
+        let live_default_tail_source_start = if !had_pending_queue && !had_structural_tail {
+            self.live_default_tail_source_start()
+        } else {
+            None
+        };
+        let emitted_source_boundary =
+            self.source_boundary_after_rendered_len(self.emitted_stable_len);
         self.render_mode = render_mode;
+        self.stable_prefix_len_cache = None;
         if self.raw_source.is_empty() {
-            return;
+            return false;
         }
 
         self.recompute_streaming_render();
-        self.emitted_stable_len = self.emitted_stable_len.min(self.rendered_lines.len());
-        if had_pending_queue
-            && self.emitted_stable_len == self.rendered_lines.len()
-            && self.emitted_stable_len > 0
-        {
-            self.emitted_stable_len -= 1;
+        if let Some((partial_line, partial_queue_len)) = partial_line.zip(partial_queue_len) {
+            self.preserve_partial_source_line_queue(partial_line, partial_queue_len);
+            return true;
         }
-        self.state.clear_queue();
-        if self.emitted_stable_len > 0 && !had_pending_queue && !had_live_tail {
-            self.enqueued_stable_len = self.rendered_lines.len();
-            return;
+        self.emitted_stable_len = self.rendered_len_for_source_boundary(emitted_source_boundary);
+        let target_stable_len = self.compute_target_stable_len();
+        if had_pending_queue
+            && self.emitted_stable_len >= target_stable_len
+            && target_stable_len > 0
+        {
+            self.emitted_stable_len = target_stable_len;
+        }
+        self.clear_stable_queue();
+        if self.emitted_stable_len > 0 && !had_pending_queue && !had_structural_tail {
+            let target_stable_len = if let Some(source_start) = live_default_tail_source_start {
+                self.stable_prefix_len_for_source_start(source_start)
+            } else {
+                self.compute_target_stable_len()
+            };
+            self.emitted_stable_len = target_stable_len;
+            self.enqueued_stable_len = target_stable_len;
+            return true;
         }
         self.rebuild_stable_queue_from_render();
+        true
     }
 
     /// Compute how many rendered lines should be in the stable region.
     fn compute_target_stable_len(&mut self) -> usize {
-        let tail_budget = self.active_tail_budget_lines();
-        self.rendered_lines
-            .len()
-            .saturating_sub(tail_budget)
+        self.stable_len_before_emitted_floor()
             .max(self.emitted_stable_len)
+    }
+
+    fn stable_len_before_emitted_floor(&mut self) -> usize {
+        let tail_budget = self.active_tail_budget_lines();
+        self.rendered_lines.len().saturating_sub(tail_budget)
     }
 
     /// Advance `enqueued_stable_len` toward the target stable boundary and enqueue any
@@ -335,7 +436,7 @@ impl StreamCore {
         // A structural rewrite moved the stable boundary backward into enqueue-but-unemitted
         // lines. Rebuild queue from the latest snapshot.
         if target_stable_len < self.enqueued_stable_len {
-            self.state.clear_queue();
+            self.clear_stable_queue();
             if self.emitted_stable_len < target_stable_len {
                 self.state.enqueue(
                     self.rendered_lines[self.emitted_stable_len..target_stable_len].to_vec(),
@@ -362,12 +463,90 @@ impl StreamCore {
     /// current render.
     fn rebuild_stable_queue_from_render(&mut self) {
         let target_stable_len = self.compute_target_stable_len();
-        self.state.clear_queue();
+        self.clear_stable_queue();
         if self.emitted_stable_len < target_stable_len {
             self.state
                 .enqueue(self.rendered_lines[self.emitted_stable_len..target_stable_len].to_vec());
         }
         self.enqueued_stable_len = target_stable_len;
+    }
+
+    fn partial_source_line_queue_len(&mut self, partial_line: &PartialSourceLine) -> usize {
+        if self.synthetic_queue_remaining > 0 {
+            return self.synthetic_queue_remaining.min(self.state.queued_len());
+        }
+
+        let source_line_end_len = self.rendered_len_for_source_boundary(partial_line.source_end);
+        source_line_end_len
+            .saturating_sub(self.emitted_stable_len)
+            .min(self.state.queued_len())
+    }
+
+    fn preserve_partial_source_line_queue(
+        &mut self,
+        partial_line: PartialSourceLine,
+        partial_queue_len: usize,
+    ) {
+        let source_line_start_len =
+            self.rendered_len_for_source_boundary(partial_line.source_start);
+        let source_line_end_len = self.rendered_len_for_source_boundary(partial_line.source_end);
+        let target_stable_len = self.compute_target_stable_len();
+
+        // Keep the queued suffix built before the remap until this partially
+        // emitted source line drains. Rebuilding that suffix after resize or
+        // `/raw` requires parsing rendered rich markdown back into source
+        // bytes, which is fragile for inline Markdown and expensive on the UI
+        // thread.
+        self.emitted_stable_len = source_line_start_len;
+        self.enqueued_stable_len = source_line_end_len.max(target_stable_len);
+        if partial_queue_len > 0 {
+            self.synthetic_queue_remaining = partial_queue_len;
+            self.synthetic_queue_target_emitted_len = Some(source_line_end_len);
+            self.synthetic_queue_partial = Some(partial_line);
+        } else {
+            self.clear_synthetic_queue_accounting();
+        }
+    }
+
+    fn clear_stable_queue(&mut self) {
+        self.state.clear_queue();
+        self.clear_synthetic_queue_accounting();
+    }
+
+    fn clear_synthetic_queue_accounting(&mut self) {
+        self.synthetic_queue_remaining = 0;
+        self.synthetic_queue_target_emitted_len = None;
+        self.synthetic_queue_partial = None;
+    }
+
+    fn clear_queue_for_interruption(&mut self) {
+        self.state.clear_queue();
+        if self.synthetic_queue_remaining == 0 {
+            self.synthetic_queue_partial = None;
+        }
+        self.synthetic_queue_remaining = 0;
+        self.synthetic_queue_target_emitted_len = None;
+    }
+
+    fn account_emitted_step(&mut self, step: &[HyperlinkLine]) {
+        let mut ordinary_lines = step.len();
+        if self.synthetic_queue_remaining > 0 {
+            let synthetic_lines = ordinary_lines.min(self.synthetic_queue_remaining);
+            if let Some(partial_line) = &mut self.synthetic_queue_partial {
+                partial_line
+                    .emitted_prefix
+                    .extend(step[..synthetic_lines].to_vec());
+            }
+            ordinary_lines -= synthetic_lines;
+            self.synthetic_queue_remaining -= synthetic_lines;
+            if self.synthetic_queue_remaining == 0
+                && let Some(target_len) = self.synthetic_queue_target_emitted_len.take()
+            {
+                self.emitted_stable_len = target_len;
+                self.synthetic_queue_partial = None;
+            }
+        }
+        self.emitted_stable_len += ordinary_lines;
     }
 
     /// How many rendered lines to withhold as mutable tail.
@@ -376,8 +555,9 @@ impl StreamCore {
     /// table region is held as tail because adding a row can reshape table
     /// column widths. For `PendingHeader`, only content from the speculative
     /// header line onward is kept mutable so earlier prose can continue
-    /// streaming. When no table is detected, everything flows directly to
-    /// stable. This is the core decision point for the holdback mechanism.
+    /// streaming. When no table is detected, the configured default source
+    /// suffix remains mutable. This is the core decision point for the holdback
+    /// mechanism.
     fn active_tail_budget_lines(&mut self) -> usize {
         if self.render_mode == HistoryRenderMode::Raw {
             return 0;
@@ -389,7 +569,7 @@ impl StreamCore {
             | TableHoldbackState::PendingHeader {
                 header_start: start,
             } => self.tail_budget_from_source_start(start),
-            TableHoldbackState::None => 0,
+            TableHoldbackState::None => self.default_tail_budget_lines(),
         };
         tracing::trace!(
             state = ?holdback_state,
@@ -434,11 +614,8 @@ impl StreamCore {
         }
 
         let render_start = Instant::now();
-        let stable_prefix_render = render_markdown_agent_with_links_and_cwd(
-            &self.raw_source[..source_start.min(self.raw_source.len())],
-            self.width,
-            Some(self.cwd.as_path()),
-        );
+        let stable_prefix_render =
+            self.render_source(&self.raw_source[..source_start.min(self.raw_source.len())]);
         let stable_prefix_len = stable_prefix_render.len();
         tracing::trace!(
             source_start,
@@ -454,6 +631,262 @@ impl StreamCore {
         });
         stable_prefix_len
     }
+
+    fn rendered_len_for_source_boundary(&mut self, source_boundary: usize) -> usize {
+        if source_boundary == 0 {
+            return 0;
+        }
+        if source_boundary >= self.raw_source.len() {
+            return self.rendered_lines.len();
+        }
+        self.stable_prefix_len_for_source_start(source_boundary)
+    }
+
+    fn source_boundary_after_rendered_len(&self, rendered_len: usize) -> usize {
+        if rendered_len == 0 || self.raw_source.is_empty() {
+            return 0;
+        }
+        if rendered_len >= self.rendered_lines.len() {
+            return self.raw_source.len();
+        }
+
+        let mut boundaries = self
+            .raw_source
+            .match_indices('\n')
+            .map(|(idx, _)| idx + 1)
+            .collect::<Vec<_>>();
+        if boundaries.last().copied() != Some(self.raw_source.len()) {
+            boundaries.push(self.raw_source.len());
+        }
+
+        let idx = boundaries.partition_point(|boundary| {
+            self.render_source(&self.raw_source[..*boundary]).len() < rendered_len
+        });
+        boundaries
+            .get(idx)
+            .copied()
+            .unwrap_or(self.raw_source.len())
+    }
+
+    fn partial_source_line_after_rendered_len(
+        &self,
+        rendered_len: usize,
+    ) -> Option<PartialSourceLine> {
+        if rendered_len == 0 || rendered_len >= self.rendered_lines.len() {
+            return None;
+        }
+
+        let mut source_start = 0;
+        let mut source_start_rendered_len = 0;
+        for source_end in self.source_line_boundaries() {
+            let source_end_rendered_len = self.render_source(&self.raw_source[..source_end]).len();
+            if rendered_len < source_end_rendered_len {
+                if rendered_len <= source_start_rendered_len {
+                    return None;
+                }
+                let emitted_prefix =
+                    self.rendered_lines[source_start_rendered_len..rendered_len].to_vec();
+                return Some(PartialSourceLine {
+                    source_start,
+                    source_end,
+                    emitted_prefix,
+                });
+            }
+            source_start = source_end;
+            source_start_rendered_len = source_end_rendered_len;
+        }
+        None
+    }
+
+    fn source_line_boundaries(&self) -> Vec<usize> {
+        let mut boundaries = self
+            .raw_source
+            .match_indices('\n')
+            .map(|(idx, _)| idx + 1)
+            .collect::<Vec<_>>();
+        if boundaries.last().copied() != Some(self.raw_source.len()) {
+            boundaries.push(self.raw_source.len());
+        }
+        boundaries
+    }
+
+    fn default_tail_budget_lines(&mut self) -> usize {
+        if self.default_tail_lines == 0 || self.rendered_lines.is_empty() {
+            return 0;
+        }
+        let Some(source_start) = self.default_tail_source_start() else {
+            return 0;
+        };
+        self.tail_budget_from_source_start(source_start)
+    }
+
+    fn live_default_tail_source_start(&self) -> Option<usize> {
+        if self.default_tail_lines == 0 || self.enqueued_stable_len >= self.rendered_lines.len() {
+            return None;
+        }
+        self.default_tail_source_start()
+    }
+
+    fn default_tail_source_start(&self) -> Option<usize> {
+        tail_source_start(&self.raw_source, self.default_tail_lines)
+    }
+
+    fn cache_default_tail_prefix_after_append(
+        &mut self,
+        previous_source_len: usize,
+        previous_rendered_len: usize,
+    ) {
+        if self.render_mode == HistoryRenderMode::Raw || self.default_tail_lines != 1 {
+            return;
+        }
+        if self.default_tail_source_start() != Some(previous_source_len) {
+            return;
+        }
+        self.stable_prefix_len_cache = Some(StablePrefixLenCache {
+            source_start: previous_source_len,
+            width: self.width,
+            stable_prefix_len: previous_rendered_len,
+        });
+    }
+
+    fn requires_final_scrollback_reflow(&self) -> bool {
+        self.render_mode != HistoryRenderMode::Raw
+            && !matches!(self.holdback_scanner.state(), TableHoldbackState::None)
+    }
+}
+
+fn trim_rendered_prefix(
+    lines: Vec<HyperlinkLine>,
+    emitted_prefix: &[HyperlinkLine],
+) -> Vec<HyperlinkLine> {
+    let prefix_text = emitted_prefix
+        .iter()
+        .map(hyperlink_line_text)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut prefix_chars = emitted_prefix
+        .iter()
+        .map(hyperlink_line_text)
+        .map(|text| text.chars().count())
+        .sum::<usize>();
+    if prefix_chars == 0 {
+        return lines;
+    }
+
+    let mut out = Vec::with_capacity(lines.len());
+    for line in lines {
+        let text = hyperlink_line_text(&line);
+        let line_chars = text.chars().count();
+        let chars_to_skip = if !prefix_text.is_empty() {
+            text.find(&prefix_text)
+                .map(|start| text[..start].chars().count() + prefix_text.chars().count())
+        } else {
+            None
+        };
+        if prefix_chars >= line_chars {
+            prefix_chars -= line_chars;
+            continue;
+        }
+        if prefix_chars > 0 {
+            let chars_to_skip = chars_to_skip.unwrap_or(prefix_chars);
+            prefix_chars = 0;
+            if let Some(trimmed_line) = trim_hyperlink_line_prefix(line, chars_to_skip) {
+                out.push(trimmed_line);
+            }
+        } else {
+            out.push(line);
+        }
+    }
+    out
+}
+
+fn trim_hyperlink_line_prefix(line: HyperlinkLine, chars_to_skip: usize) -> Option<HyperlinkLine> {
+    let text = hyperlink_line_text(&line);
+    let leading_whitespace = text
+        .chars()
+        .skip(chars_to_skip)
+        .take_while(|ch| ch.is_whitespace())
+        .count();
+    let total_chars_to_skip = chars_to_skip + leading_whitespace;
+    if total_chars_to_skip >= text.chars().count() {
+        return None;
+    }
+
+    let skipped_text = text.chars().take(total_chars_to_skip).collect::<String>();
+    let skipped_columns = skipped_text.width();
+    let mut remaining_chars_to_skip = total_chars_to_skip;
+    let mut spans = Vec::with_capacity(line.line.spans.len());
+    for span in line.line.spans {
+        let span_chars = span.content.chars().count();
+        if remaining_chars_to_skip >= span_chars {
+            remaining_chars_to_skip -= span_chars;
+            continue;
+        }
+        if remaining_chars_to_skip > 0 {
+            let suffix = span
+                .content
+                .chars()
+                .skip(remaining_chars_to_skip)
+                .collect::<String>();
+            spans.push(Span {
+                content: suffix.into(),
+                style: span.style,
+            });
+            remaining_chars_to_skip = 0;
+        } else {
+            spans.push(span);
+        }
+    }
+
+    let hyperlinks = line
+        .hyperlinks
+        .into_iter()
+        .filter_map(|link| {
+            if link.columns.end <= skipped_columns {
+                None
+            } else {
+                Some(TerminalHyperlink {
+                    columns: link.columns.start.saturating_sub(skipped_columns)
+                        ..link.columns.end.saturating_sub(skipped_columns),
+                    destination: link.destination,
+                })
+            }
+        })
+        .collect::<Vec<_>>();
+    Some(HyperlinkLine {
+        line: Line::from(spans).style(line.line.style),
+        hyperlinks,
+    })
+}
+
+fn hyperlink_line_text(line: &HyperlinkLine) -> String {
+    line.line
+        .spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect()
+}
+
+fn tail_source_start(source: &str, tail_lines: usize) -> Option<usize> {
+    if source.is_empty() || tail_lines == 0 {
+        return None;
+    }
+
+    let mut end = source.len();
+    if source.as_bytes().last() == Some(&b'\n') {
+        end = end.saturating_sub(1);
+    }
+    let content_end = end;
+
+    let mut start = 0;
+    for _ in 0..tail_lines {
+        start = source[..end].rfind('\n').map(|idx| idx + 1).unwrap_or(0);
+        end = start.saturating_sub(1);
+    }
+    if start == content_end && start > 0 {
+        start = source[..end].rfind('\n').map(|idx| idx + 1).unwrap_or(0);
+    }
+    Some(start)
 }
 
 /// Controller for streaming agent message content with table-aware holdback.
@@ -472,7 +905,7 @@ impl StreamController {
     /// the old viewport until app-level reflow repairs the finalized transcript.
     pub(crate) fn new(width: Option<usize>, cwd: &Path, render_mode: HistoryRenderMode) -> Self {
         Self {
-            core: StreamCore::new(width, cwd, render_mode),
+            core: StreamCore::new(width, cwd, render_mode, /*default_tail_lines*/ 1),
             header_emitted: false,
         }
     }
@@ -532,13 +965,18 @@ impl StreamController {
         !self.header_emitted && self.core.enqueued_stable_len == 0
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn has_live_tail(&self) -> bool {
         self.core.has_tail()
     }
 
+    pub(crate) fn requires_final_scrollback_reflow(&self) -> bool {
+        self.core.requires_final_scrollback_reflow()
+    }
+
     pub(crate) fn clear_queue(&mut self) {
-        self.core.state.clear_queue();
+        self.core.clear_queue_for_interruption();
         self.core.enqueued_stable_len = self.core.emitted_stable_len;
     }
 
@@ -546,8 +984,8 @@ impl StreamController {
         self.core.set_width(width);
     }
 
-    pub(crate) fn set_render_mode(&mut self, render_mode: HistoryRenderMode) {
-        self.core.set_render_mode(render_mode);
+    pub(crate) fn set_render_mode(&mut self, render_mode: HistoryRenderMode) -> bool {
+        self.core.set_render_mode(render_mode)
     }
 
     fn emit(&mut self, lines: Vec<HyperlinkLine>) -> Option<Box<dyn HistoryCell>> {
@@ -585,7 +1023,7 @@ impl PlanStreamController {
     /// callers must update it when the terminal width changes.
     pub(crate) fn new(width: Option<usize>, cwd: &Path, render_mode: HistoryRenderMode) -> Self {
         Self {
-            core: StreamCore::new(width, cwd, render_mode),
+            core: StreamCore::new(width, cwd, render_mode, /*default_tail_lines*/ 1),
             header_emitted: false,
             top_padding_emitted: false,
         }
@@ -635,9 +1073,14 @@ impl PlanStreamController {
         self.core.queued_lines()
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn has_live_tail(&self) -> bool {
         self.core.has_tail()
+    }
+
+    pub(crate) fn requires_final_scrollback_reflow(&self) -> bool {
+        self.core.requires_final_scrollback_reflow()
     }
 
     #[inline]
@@ -663,7 +1106,7 @@ impl PlanStreamController {
     }
 
     pub(crate) fn clear_queue(&mut self) {
-        self.core.state.clear_queue();
+        self.core.clear_queue_for_interruption();
         self.core.enqueued_stable_len = self.core.emitted_stable_len;
     }
 
@@ -671,8 +1114,8 @@ impl PlanStreamController {
         self.core.set_width(width);
     }
 
-    pub(crate) fn set_render_mode(&mut self, render_mode: HistoryRenderMode) {
-        self.core.set_render_mode(render_mode);
+    pub(crate) fn set_render_mode(&mut self, render_mode: HistoryRenderMode) -> bool {
+        self.core.set_render_mode(render_mode)
     }
 
     fn emit(
@@ -748,6 +1191,18 @@ mod tests {
         PlanStreamController::new(width, &test_cwd(), HistoryRenderMode::Rich)
     }
 
+    const HAPPY_PATH_DUPLICATE_REPRO_DELTAS: &[&str] = &[
+        "**Happy Path**\n",
+        "\n",
+        "1. In the second terminal, make the smoke home non-writable:\n",
+        "   ```fish\n",
+        "   chmod a-w $CODEX_SMOKE_HOME\n",
+        "   ```\n",
+        "   Expected: the running TUI stays open.\n",
+        "\n",
+        "2. In the TUI, type `/model` and press Enter.\n",
+    ];
+
     fn lines_to_plain_strings(lines: &[ratatui::text::Line<'_>]) -> Vec<String> {
         lines
             .iter()
@@ -786,6 +1241,63 @@ mod tests {
             .collect()
     }
 
+    fn collect_visible_stream_snapshots(deltas: &[&str], width: Option<usize>) -> Vec<Vec<String>> {
+        let mut ctrl = stream_controller(width);
+        let mut committed_lines = Vec::new();
+        let mut snapshots = Vec::new();
+        for delta in deltas {
+            ctrl.push(delta);
+            while let (Some(cell), idle) = ctrl.on_commit_tick() {
+                committed_lines.extend(cell.transcript_lines(u16::MAX));
+                if idle {
+                    break;
+                }
+            }
+
+            let mut visible = lines_to_plain_strings(&committed_lines)
+                .into_iter()
+                .map(|s| s.chars().skip(2).collect::<String>())
+                .collect::<Vec<_>>();
+            visible.extend(hyperlink_lines_to_plain_strings(&ctrl.current_tail_lines()));
+            snapshots.push(visible);
+        }
+        snapshots
+    }
+
+    fn collect_visible_plan_stream_snapshots(
+        deltas: &[&str],
+        width: Option<usize>,
+    ) -> Vec<Vec<String>> {
+        let mut ctrl = plan_stream_controller(width);
+        let mut committed_lines = Vec::new();
+        let mut snapshots = Vec::new();
+        for delta in deltas {
+            ctrl.push(delta);
+            while let (Some(cell), idle) = ctrl.on_commit_tick() {
+                committed_lines.extend(cell.transcript_lines(u16::MAX));
+                if idle {
+                    break;
+                }
+            }
+
+            let mut visible = lines_to_plain_strings(&committed_lines);
+            visible.extend(hyperlink_lines_to_plain_strings(
+                &ctrl.current_tail_display_lines(),
+            ));
+            snapshots.push(visible);
+        }
+        snapshots
+    }
+
+    fn format_stream_snapshots(snapshots: &[Vec<String>]) -> String {
+        snapshots
+            .iter()
+            .enumerate()
+            .map(|(idx, lines)| format!("after delta {idx}:\n{}", lines.join("\n")))
+            .collect::<Vec<_>>()
+            .join("\n---\n")
+    }
+
     fn collect_plan_streamed_lines(deltas: &[&str], width: Option<usize>) -> Vec<String> {
         let mut ctrl = plan_stream_controller(width);
         let mut lines = Vec::new();
@@ -808,7 +1320,8 @@ mod tests {
     fn controller_set_width_rebuilds_queued_lines() {
         let mut ctrl = stream_controller(Some(120));
         let delta = "This is a long line that should wrap into multiple rows when resized.\n";
-        assert!(ctrl.push(delta));
+        assert!(!ctrl.push(delta));
+        assert!(ctrl.push("tail line\n"));
         assert_eq!(ctrl.queued_lines(), 1);
 
         ctrl.set_width(Some(24));
@@ -832,6 +1345,7 @@ mod tests {
         let line =
             "This is a long line that definitely wraps when the terminal shrinks to 24 columns.\n";
         ctrl.push(line);
+        ctrl.push("tail line\n");
         let (cell, _) = ctrl.on_commit_tick_batch(usize::MAX);
         assert!(cell.is_some(), "expected emitted cell");
         assert_eq!(ctrl.queued_lines(), 0);
@@ -848,7 +1362,8 @@ mod tests {
     #[test]
     fn controller_tick_batch_zero_is_noop() {
         let mut ctrl = stream_controller(Some(80));
-        assert!(ctrl.push("line one\n"));
+        assert!(!ctrl.push("line one\n"));
+        assert!(ctrl.push("line two\n"));
         assert_eq!(ctrl.queued_lines(), 1);
 
         let (cell, idle) = ctrl.on_commit_tick_batch(/*max_lines*/ 0);
@@ -914,6 +1429,66 @@ mod tests {
     }
 
     #[test]
+    fn controller_does_not_duplicate_list_continuation_after_fenced_code() {
+        let snapshots =
+            collect_visible_stream_snapshots(HAPPY_PATH_DUPLICATE_REPRO_DELTAS, Some(/*width*/ 80));
+
+        for lines in &snapshots {
+            let expected_count = lines
+                .iter()
+                .filter(|line| line.trim() == "Expected: the running TUI stays open.")
+                .count();
+            assert!(
+                expected_count <= 1,
+                "expected list continuation to render at most once, got {lines:?}",
+            );
+        }
+        let final_count = snapshots
+            .last()
+            .into_iter()
+            .flatten()
+            .filter(|line| line.trim() == "Expected: the running TUI stays open.")
+            .count();
+        assert_eq!(
+            final_count, 1,
+            "expected final visible snapshot to include the list continuation once"
+        );
+    }
+
+    #[test]
+    fn controller_streamed_list_continuation_snapshot() {
+        let snapshots =
+            collect_visible_stream_snapshots(HAPPY_PATH_DUPLICATE_REPRO_DELTAS, Some(/*width*/ 80));
+
+        insta::assert_snapshot!(format_stream_snapshots(&snapshots));
+    }
+
+    #[test]
+    fn plan_controller_does_not_duplicate_list_continuation_after_fenced_code() {
+        let lines =
+            collect_plan_streamed_lines(HAPPY_PATH_DUPLICATE_REPRO_DELTAS, Some(/*width*/ 80));
+
+        let expected_count = lines
+            .iter()
+            .filter(|line| line.trim() == "Expected: the running TUI stays open.")
+            .count();
+        assert_eq!(
+            expected_count, 1,
+            "expected plan list continuation to render once, got {lines:?}",
+        );
+    }
+
+    #[test]
+    fn plan_controller_streamed_list_continuation_snapshot() {
+        let snapshots = collect_visible_plan_stream_snapshots(
+            HAPPY_PATH_DUPLICATE_REPRO_DELTAS,
+            Some(/*width*/ 80),
+        );
+
+        insta::assert_snapshot!(format_stream_snapshots(&snapshots));
+    }
+
+    #[test]
     fn controller_live_tail_rerenders_table_tail_after_resize() {
         let mut ctrl = stream_controller(Some(96));
         ctrl.push("| # | Feature | Details | Link |\n");
@@ -968,37 +1543,42 @@ mod tests {
     }
 
     #[test]
-    fn controller_set_width_partial_drain_keeps_pending_queue() {
+    fn controller_set_width_partial_drain_does_not_duplicate_emitted_prefix() {
         let mut ctrl = stream_controller(Some(40));
         ctrl.push("AAAA BBBB CCCC DDDD EEEE FFFF GGGG HHHH IIII JJJJ\n");
         ctrl.push("second line\n");
 
         let (cell, idle) = ctrl.on_commit_tick();
-        assert!(cell.is_some(), "expected 1 emitted line");
+        let emitted_before_resize = cell
+            .expect("expected 1 emitted line")
+            .transcript_lines(u16::MAX);
         assert!(!idle, "queue should still have lines");
         assert!(ctrl.queued_lines() > 0, "expected pending queued lines");
 
-        ctrl.set_width(Some(20));
+        ctrl.set_width(Some(/*width*/ 120));
 
         assert!(
             ctrl.queued_lines() > 0,
-            "resize must preserve pending queued lines"
+            "un-emitted source-line suffix should remain queued after widening"
         );
 
-        let mut drained = Vec::new();
-        for _ in 0..64 {
-            let (cell, is_idle) = ctrl.on_commit_tick();
-            if let Some(cell) = cell {
-                drained.extend(lines_to_plain_strings(&cell.transcript_lines(u16::MAX)));
-            }
-            if is_idle {
-                break;
-            }
-        }
-
+        let (cell, _source) = ctrl.finalize();
+        let final_lines = cell
+            .map(|cell| lines_to_plain_strings(&cell.transcript_lines(u16::MAX)))
+            .unwrap_or_default();
+        let emitted_before_resize = lines_to_plain_strings(&emitted_before_resize).join("\n");
+        let finalized_after_resize = final_lines.join("\n");
         assert!(
-            drained.iter().any(|l| l.contains("second line")),
-            "pending lines should continue draining after resize; got {drained:?}",
+            !finalized_after_resize.contains("AAAA BBBB CCCC"),
+            "finalize must not replay the already-visible line prefix; emitted before resize: {emitted_before_resize:?}, finalized after resize: {finalized_after_resize:?}",
+        );
+        assert!(
+            finalized_after_resize.contains("IIII JJJJ"),
+            "finalize must preserve the un-emitted source-line suffix; emitted before resize: {emitted_before_resize:?}, finalized after resize: {finalized_after_resize:?}",
+        );
+        assert!(
+            final_lines.iter().any(|line| line.contains("second line")),
+            "ordinary mutable tail should flush on finalize; got {final_lines:?}",
         );
     }
 
@@ -1019,6 +1599,118 @@ mod tests {
     }
 
     #[test]
+    fn controller_set_width_preserves_default_tail_after_stable_prefix_compresses() {
+        let mut ctrl = stream_controller(Some(/*width*/ 24));
+        ctrl.push("AAAA BBBB CCCC DDDD EEEE FFFF GGGG HHHH IIII JJJJ\n");
+        ctrl.push("tail stays visible\n");
+
+        let (_cell, idle) = ctrl.on_commit_tick_batch(usize::MAX);
+        assert!(idle, "stable prefix should fully drain");
+        assert_eq!(ctrl.queued_lines(), 0, "expected empty queue before resize");
+        assert!(
+            ctrl.has_live_tail(),
+            "expected short second line to be held as the default tail",
+        );
+
+        ctrl.set_width(Some(/*width*/ 120));
+
+        let tail_after_resize = hyperlink_lines_to_plain_strings(&ctrl.current_tail_lines());
+        assert_eq!(
+            tail_after_resize,
+            vec!["tail stays visible".to_string()],
+            "wider resize must not mark the default tail as already emitted",
+        );
+
+        let (cell, _source) = ctrl.finalize();
+        let finalized = cell
+            .map(|cell| lines_to_plain_strings(&cell.transcript_lines(u16::MAX)))
+            .unwrap_or_default();
+        assert_eq!(
+            finalized,
+            vec!["  tail stays visible".to_string()],
+            "finalize should still flush the preserved default tail",
+        );
+    }
+
+    #[test]
+    fn controller_default_tail_caches_single_line_append_prefix() {
+        let mut ctrl = stream_controller(Some(/*width*/ 80));
+        ctrl.push("alpha\n");
+        ctrl.push("beta\n");
+
+        let cache = ctrl
+            .core
+            .stable_prefix_len_cache
+            .as_ref()
+            .expect("expected default-tail prefix cache for single-line append");
+        assert_eq!(cache.source_start, "alpha\n".len());
+        assert_eq!(cache.width, Some(/*width*/ 80));
+        assert_eq!(cache.stable_prefix_len, 1);
+    }
+
+    #[test]
+    fn controller_set_render_mode_does_not_replay_drained_raw_output() {
+        let mut ctrl =
+            StreamController::new(Some(/*width*/ 120), &test_cwd(), HistoryRenderMode::Raw);
+        ctrl.push("AAAA BBBB CCCC DDDD EEEE FFFF GGGG HHHH IIII JJJJ\n");
+        ctrl.push("tail already emitted\n");
+
+        let (_cell, idle) = ctrl.on_commit_tick_batch(usize::MAX);
+        assert!(idle, "raw stable output should fully drain");
+        assert_eq!(ctrl.queued_lines(), 0, "expected empty queue before toggle");
+
+        ctrl.set_render_mode(HistoryRenderMode::Rich);
+
+        let (cell, _source) = ctrl.finalize();
+        assert!(
+            cell.is_none(),
+            "already-drained raw output must not be replayed after switching to rich mode",
+        );
+    }
+
+    #[test]
+    fn controller_set_render_mode_preserves_held_default_tail_when_switching_to_raw() {
+        let mut ctrl = stream_controller(Some(/*width*/ 120));
+        ctrl.push("prefix already emitted\n");
+        ctrl.push("tail stays visible\n");
+
+        let (_cell, idle) = ctrl.on_commit_tick_batch(usize::MAX);
+        assert!(idle, "stable prefix should fully drain");
+        assert_eq!(ctrl.queued_lines(), 0, "expected empty queue before toggle");
+        assert!(
+            ctrl.has_live_tail(),
+            "expected second line to be held as the default tail",
+        );
+
+        ctrl.set_render_mode(HistoryRenderMode::Raw);
+
+        let tail_after_toggle = hyperlink_lines_to_plain_strings(&ctrl.current_tail_lines());
+        assert_eq!(
+            tail_after_toggle,
+            vec!["tail stays visible".to_string()],
+            "raw toggle must not mark the held default tail as already emitted",
+        );
+
+        assert!(
+            ctrl.push("new raw line\n"),
+            "next raw line should make the preserved tail stable",
+        );
+        let (cell, idle) = ctrl.on_commit_tick_batch(usize::MAX);
+        assert!(idle, "raw stable output should fully drain");
+        let emitted = cell
+            .map(|cell| lines_to_plain_strings(&cell.transcript_lines(u16::MAX)))
+            .unwrap_or_default();
+        assert_eq!(
+            emitted,
+            vec![
+                "  tail stays visible".to_string(),
+                "  new raw line".to_string(),
+            ],
+            "held tail should drain before newer raw output",
+        );
+    }
+
+    #[test]
     fn controller_set_width_preserves_table_tail_when_queue_is_empty() {
         let mut ctrl = stream_controller(Some(80));
         ctrl.push("intro line\n");
@@ -1028,6 +1720,8 @@ mod tests {
         assert_eq!(ctrl.queued_lines(), 0, "expected empty queue before table");
 
         ctrl.push("| A | B |\n");
+        let (_cell, idle) = ctrl.on_commit_tick();
+        assert!(idle, "pre-table intro should drain before resize");
         assert_eq!(
             ctrl.queued_lines(),
             0,
@@ -1074,11 +1768,16 @@ mod tests {
     #[test]
     fn plan_controller_holds_table_header_as_live_tail() {
         let mut ctrl = plan_stream_controller(Some(80));
-        assert!(ctrl.push("Intro\n"));
-        let (_cell, idle) = ctrl.on_commit_tick_batch(usize::MAX);
+        assert!(!ctrl.push("Intro\n"));
+        assert!(
+            ctrl.has_live_tail(),
+            "expected plan intro to start as mutable tail",
+        );
+
+        assert!(ctrl.push("| Step | Owner |\n"));
+        let (_cell, idle) = ctrl.on_commit_tick_batch(/*max_lines*/ usize::MAX);
         assert!(idle, "intro line should fully drain");
 
-        assert!(!ctrl.push("| Step | Owner |\n"));
         assert!(
             ctrl.has_live_tail(),
             "expected plan table header to be held"
@@ -1247,7 +1946,7 @@ mod tests {
         let mut ctrl = stream_controller(Some(80));
 
         ctrl.push("Intro line before table.\n");
-        assert_eq!(ctrl.queued_lines(), 1);
+        assert_eq!(ctrl.queued_lines(), 0);
 
         ctrl.push("| Key | Value |\n");
         ctrl.push("| --- | --- |\n");
@@ -1879,7 +2578,7 @@ mod tests {
             "expected non-empty queue before resize"
         );
 
-        ctrl.set_width(Some(120));
+        ctrl.set_width(Some(/*width*/ 120));
 
         let (cell, _source) = ctrl.finalize();
         let remaining = cell
@@ -1889,18 +2588,22 @@ mod tests {
             .map(|line| line.chars().skip(2).collect::<String>())
             .collect::<Vec<_>>();
         assert!(
-            remaining.iter().any(|line| line.contains("tail line")),
+            remaining.iter().any(|line| line.contains("riverbank"))
+                && remaining.iter().any(|line| line.contains("tail line")),
             "un-emitted content should remain after resize remap: {remaining:?}",
         );
     }
 
     #[test]
-    fn controller_set_width_partial_wrapped_emit_keeps_wrapped_remainder() {
-        let mut ctrl = stream_controller(Some(18));
+    fn controller_set_width_partial_wrapped_emit_does_not_replay_prefix() {
+        let mut ctrl = stream_controller(Some(/*width*/ 18));
         ctrl.push("alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu\n");
+        ctrl.push("tail line\n");
 
         let (first_emit, idle) = ctrl.on_commit_tick();
-        assert!(first_emit.is_some(), "expected first wrapped line emission");
+        let first_emit = first_emit
+            .expect("expected first wrapped line emission")
+            .transcript_lines(u16::MAX);
         assert!(!idle, "expected remaining wrapped content after one tick");
         assert!(
             ctrl.queued_lines() > 0,
@@ -1913,10 +2616,368 @@ mod tests {
         let remaining = cell
             .map(|c| lines_to_plain_strings(&c.transcript_lines(u16::MAX)))
             .unwrap_or_default();
-        let joined = remaining.join(" ");
+        let first_emit = lines_to_plain_strings(&first_emit).join("\n");
+        let joined = remaining.join("\n");
         assert!(
-            joined.contains("kappa") || joined.contains("lambda") || joined.contains("mu"),
-            "wrapped remainder from partially emitted source line was lost after resize: {remaining:?}",
+            !joined.contains("alpha beta"),
+            "finalize must not replay the already-visible prefix; emitted before resize: {first_emit:?}, finalized after resize: {joined:?}",
+        );
+        assert!(
+            joined.contains("lambda mu"),
+            "finalize must preserve the un-emitted source-line suffix; emitted before resize: {first_emit:?}, finalized after resize: {joined:?}",
+        );
+        assert!(
+            remaining.iter().any(|line| line.contains("tail line")),
+            "ordinary mutable tail should flush on finalize; got {remaining:?}",
+        );
+    }
+
+    #[test]
+    fn controller_set_width_reuses_synthetic_partial_across_repeated_resize() {
+        let mut ctrl = stream_controller(Some(/*width*/ 18));
+        ctrl.push("alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu\n");
+        ctrl.push("tail line\n");
+
+        let (first_emit, idle) = ctrl.on_commit_tick();
+        let first_emit = first_emit
+            .expect("expected first wrapped line emission")
+            .transcript_lines(u16::MAX);
+        assert!(!idle, "expected remaining wrapped content after one tick");
+
+        ctrl.set_width(Some(/*width*/ 80));
+        assert!(
+            ctrl.queued_lines() > 0,
+            "expected synthetic queue after first resize"
+        );
+        ctrl.set_width(Some(/*width*/ 24));
+
+        let (cell, _source) = ctrl.finalize();
+        let remaining = cell
+            .map(|c| lines_to_plain_strings(&c.transcript_lines(u16::MAX)))
+            .unwrap_or_default();
+        let first_emit = lines_to_plain_strings(&first_emit).join("\n");
+        let joined = remaining.join("\n");
+        assert!(
+            !joined.contains("alpha beta"),
+            "finalize must not replay the already-visible prefix after repeated resize; emitted before resize: {first_emit:?}, finalized after resize: {joined:?}",
+        );
+        assert!(
+            joined.contains("lambda mu") && joined.contains("tail line"),
+            "repeated resize must preserve un-emitted suffix and tail; emitted before resize: {first_emit:?}, finalized after resize: {joined:?}",
+        );
+    }
+
+    #[test]
+    fn controller_set_render_mode_partial_wrapped_emit_preserves_remaining_content() {
+        let mut ctrl = stream_controller(Some(/*width*/ 18));
+        ctrl.push("alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu\n");
+        ctrl.push("tail line\n");
+
+        let (first_emit, idle) = ctrl.on_commit_tick();
+        let first_emit = first_emit
+            .expect("expected first wrapped line emission")
+            .transcript_lines(u16::MAX);
+        assert!(!idle, "expected remaining wrapped content after one tick");
+        assert!(
+            ctrl.queued_lines() > 0,
+            "expected queued wrapped remainder before raw toggle"
+        );
+
+        ctrl.set_render_mode(HistoryRenderMode::Raw);
+
+        let (cell, _source) = ctrl.finalize();
+        let remaining = cell
+            .map(|c| lines_to_plain_strings(&c.transcript_lines(u16::MAX)))
+            .unwrap_or_default();
+        let first_emit = lines_to_plain_strings(&first_emit).join("\n");
+        let joined = remaining.join("\n");
+        assert!(
+            !joined.contains("alpha beta"),
+            "finalize must not replay the already-visible prefix after raw toggle; emitted before toggle: {first_emit:?}, finalized after toggle: {joined:?}",
+        );
+        assert!(
+            joined.contains("lambda mu") && joined.contains("tail line"),
+            "finalize must preserve un-emitted content after raw toggle; emitted before toggle: {first_emit:?}, finalized after toggle: {joined:?}",
+        );
+    }
+
+    #[test]
+    fn controller_set_render_mode_preserves_queued_partial_suffix() {
+        let mut ctrl = stream_controller(Some(/*width*/ 18));
+        ctrl.push("**alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu**\n");
+        ctrl.push("tail line\n");
+
+        let (first_emit, idle) = ctrl.on_commit_tick();
+        let first_emit = first_emit
+            .expect("expected first rich wrapped line emission")
+            .transcript_lines(u16::MAX);
+        assert!(!idle, "expected remaining rich content after one tick");
+
+        ctrl.set_render_mode(HistoryRenderMode::Raw);
+
+        let (cell, _source) = ctrl.finalize();
+        let remaining = cell
+            .map(|c| lines_to_plain_strings(&c.transcript_lines(u16::MAX)))
+            .unwrap_or_default();
+        let first_emit = lines_to_plain_strings(&first_emit).join("\n");
+        let joined = remaining.join("\n");
+        assert!(
+            !joined.contains("alpha beta"),
+            "finalize must not replay the already-visible rich prefix after raw toggle; emitted before toggle: {first_emit:?}, finalized after toggle: {joined:?}",
+        );
+        assert!(
+            joined.contains("lambda mu") && joined.contains("tail line"),
+            "pending suffix should finish draining without losing content after raw toggle; emitted before toggle: {first_emit:?}, finalized after toggle: {joined:?}",
+        );
+    }
+
+    #[test]
+    fn controller_set_render_mode_raw_suffix_starts_after_rich_link_prefix() {
+        let mut ctrl = stream_controller(Some(/*width*/ 10));
+        ctrl.push(
+            "[alpha beta](https://example.com) gamma delta epsilon zeta eta theta iota kappa lambda mu\n",
+        );
+        ctrl.push("tail line\n");
+
+        let (first_emit, idle) = ctrl.on_commit_tick();
+        let first_emit = first_emit
+            .expect("expected first rich wrapped line emission")
+            .transcript_lines(u16::MAX);
+        assert!(!idle, "expected remaining rich content after one tick");
+
+        ctrl.set_render_mode(HistoryRenderMode::Raw);
+
+        let (cell, _source) = ctrl.finalize();
+        let remaining = cell
+            .map(|c| lines_to_plain_strings(&c.transcript_lines(u16::MAX)))
+            .unwrap_or_default();
+        let first_emit = lines_to_plain_strings(&first_emit).join("\n");
+        let joined = remaining.join("\n");
+        assert!(
+            !joined.contains("alpha beta"),
+            "suffix must not replay the already-visible link label after raw toggle; emitted before toggle: {first_emit:?}, finalized after toggle: {joined:?}",
+        );
+        assert!(
+            joined.contains("gamma") && joined.contains("tail line"),
+            "suffix should preserve un-emitted source after the rendered link label; emitted before toggle: {first_emit:?}, finalized after toggle: {joined:?}",
+        );
+    }
+
+    #[test]
+    fn controller_set_render_mode_raw_suffix_skips_balanced_link_destination() {
+        let mut ctrl = stream_controller(Some(/*width*/ 10));
+        ctrl.push(
+            "[alpha beta](https://example.com/a(foo)/bar) gamma delta epsilon zeta eta theta\n",
+        );
+        ctrl.push("tail line\n");
+
+        let (first_emit, idle) = ctrl.on_commit_tick();
+        let first_emit = first_emit
+            .expect("expected first rich wrapped line emission")
+            .transcript_lines(u16::MAX);
+        assert!(!idle, "expected remaining rich content after one tick");
+
+        ctrl.set_render_mode(HistoryRenderMode::Raw);
+
+        let (cell, _source) = ctrl.finalize();
+        let remaining = cell
+            .map(|c| lines_to_plain_strings(&c.transcript_lines(u16::MAX)))
+            .unwrap_or_default();
+        let first_emit = lines_to_plain_strings(&first_emit).join("\n");
+        let joined = remaining.join("\n");
+        assert!(
+            !joined.contains("alpha beta"),
+            "suffix must not replay the already-visible link label with balanced parens; emitted before toggle: {first_emit:?}, finalized after toggle: {joined:?}",
+        );
+        assert!(
+            joined.contains("gamma") && joined.contains("tail line"),
+            "suffix should preserve text after the link destination; emitted before toggle: {first_emit:?}, finalized after toggle: {joined:?}",
+        );
+    }
+
+    #[test]
+    fn controller_set_render_mode_raw_suffix_handles_nested_link_label() {
+        let mut ctrl = stream_controller(Some(/*width*/ 14));
+        ctrl.push("[alpha [beta] rest](https://example.com) gamma delta epsilon zeta\n");
+        ctrl.push("tail line\n");
+
+        let (first_emit, idle) = ctrl.on_commit_tick();
+        let first_emit = first_emit
+            .expect("expected first rich wrapped line emission")
+            .transcript_lines(u16::MAX);
+        assert!(!idle, "expected remaining rich content after one tick");
+
+        ctrl.set_render_mode(HistoryRenderMode::Raw);
+
+        let (cell, _source) = ctrl.finalize();
+        let remaining = cell
+            .map(|c| lines_to_plain_strings(&c.transcript_lines(u16::MAX)))
+            .unwrap_or_default();
+        let first_emit = lines_to_plain_strings(&first_emit).join("\n");
+        let joined = remaining.join("\n");
+        assert!(
+            !joined.contains("alpha [beta]"),
+            "suffix must not replay the already-visible nested link label after raw toggle; emitted before toggle: {first_emit:?}, finalized after toggle: {joined:?}",
+        );
+        assert!(
+            joined.contains("rest") && joined.contains("tail line"),
+            "suffix should preserve text after the nested link label; emitted before toggle: {first_emit:?}, finalized after toggle: {joined:?}",
+        );
+    }
+
+    #[test]
+    fn controller_set_render_mode_raw_suffix_offsets_heading_marker() {
+        let mut ctrl = stream_controller(Some(/*width*/ 12));
+        ctrl.push("## alpha beta gamma delta epsilon zeta eta theta\n");
+        ctrl.push("tail line\n");
+
+        let (first_emit, idle) = ctrl.on_commit_tick();
+        let first_emit = first_emit
+            .expect("expected first rich wrapped heading emission")
+            .transcript_lines(u16::MAX);
+        assert!(!idle, "expected remaining rich content after one tick");
+
+        ctrl.set_render_mode(HistoryRenderMode::Raw);
+
+        let (cell, _source) = ctrl.finalize();
+        let remaining = cell
+            .map(|c| lines_to_plain_strings(&c.transcript_lines(u16::MAX)))
+            .unwrap_or_default();
+        let first_emit = lines_to_plain_strings(&first_emit).join("\n");
+        let joined = remaining.join("\n");
+        assert!(
+            !joined.contains("## alpha beta"),
+            "raw suffix must not replay the already-visible heading prefix; emitted before toggle: {first_emit:?}, finalized after toggle: {joined:?}",
+        );
+        assert!(
+            joined.contains("delta") && joined.contains("tail line"),
+            "raw suffix should preserve un-emitted heading text; emitted before toggle: {first_emit:?}, finalized after toggle: {joined:?}",
+        );
+    }
+
+    #[test]
+    fn controller_set_render_mode_raw_suffix_preserves_escaped_marker_prefix() {
+        let mut ctrl = stream_controller(Some(/*width*/ 12));
+        ctrl.push("\\* alpha beta gamma delta epsilon zeta eta theta\n");
+        ctrl.push("tail line\n");
+
+        let (first_emit, idle) = ctrl.on_commit_tick();
+        let first_emit = first_emit
+            .expect("expected first rich wrapped escaped-marker emission")
+            .transcript_lines(u16::MAX);
+        assert!(!idle, "expected remaining rich content after one tick");
+
+        ctrl.set_render_mode(HistoryRenderMode::Raw);
+
+        let (cell, _source) = ctrl.finalize();
+        let remaining = cell
+            .map(|c| lines_to_plain_strings(&c.transcript_lines(u16::MAX)))
+            .unwrap_or_default();
+        let first_emit = lines_to_plain_strings(&first_emit).join("\n");
+        let joined = remaining.join("\n");
+        assert!(
+            !joined.contains("\\* alpha beta"),
+            "raw suffix must not replay the already-visible escaped marker prefix; emitted before toggle: {first_emit:?}, finalized after toggle: {joined:?}",
+        );
+        assert!(
+            joined.contains("delta") && joined.contains("tail line"),
+            "raw suffix should preserve un-emitted escaped-marker text; emitted before toggle: {first_emit:?}, finalized after toggle: {joined:?}",
+        );
+    }
+
+    #[test]
+    fn controller_set_render_mode_raw_suffix_skips_markdown_entity() {
+        let mut ctrl = stream_controller(Some(/*width*/ 9));
+        ctrl.push("alpha &amp; beta gamma delta epsilon zeta eta theta\n");
+        ctrl.push("tail line\n");
+
+        let (first_emit, idle) = ctrl.on_commit_tick();
+        let first_emit = first_emit
+            .expect("expected first rich wrapped entity emission")
+            .transcript_lines(u16::MAX);
+        assert!(!idle, "expected remaining rich content after one tick");
+
+        ctrl.set_render_mode(HistoryRenderMode::Raw);
+
+        let (cell, _source) = ctrl.finalize();
+        let remaining = cell
+            .map(|c| lines_to_plain_strings(&c.transcript_lines(u16::MAX)))
+            .unwrap_or_default();
+        let first_emit = lines_to_plain_strings(&first_emit).join("\n");
+        let joined = remaining.join("\n");
+        assert!(
+            !joined.contains("amp;") && !joined.contains("alpha &amp;"),
+            "raw suffix must not resume inside an already-visible markdown entity; emitted before toggle: {first_emit:?}, finalized after toggle: {joined:?}",
+        );
+        assert!(
+            joined.contains("beta") && joined.contains("tail line"),
+            "raw suffix should preserve text after the markdown entity; emitted before toggle: {first_emit:?}, finalized after toggle: {joined:?}",
+        );
+    }
+
+    #[test]
+    fn controller_clear_queue_advances_synthetic_accounting_before_finalize() {
+        let mut ctrl = stream_controller(Some(/*width*/ 18));
+        ctrl.push("alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu\n");
+        ctrl.push("tail line\n");
+
+        let (first_emit, idle) = ctrl.on_commit_tick();
+        let first_emit = first_emit
+            .expect("expected first wrapped line emission")
+            .transcript_lines(u16::MAX);
+        assert!(!idle, "expected remaining wrapped content after one tick");
+
+        ctrl.set_width(Some(/*width*/ 80));
+        assert!(
+            ctrl.queued_lines() > 0,
+            "expected synthetic queue after resizing a partially emitted source line",
+        );
+
+        ctrl.clear_queue();
+        let (cell, _source) = ctrl.finalize();
+        let remaining = cell
+            .map(|c| lines_to_plain_strings(&c.transcript_lines(u16::MAX)))
+            .unwrap_or_default();
+        let first_emit = lines_to_plain_strings(&first_emit).join("\n");
+        let joined = remaining.join("\n");
+        assert!(
+            !joined.contains("alpha beta"),
+            "finalize must not replay the already-visible prefix after clear_queue; emitted before clear: {first_emit:?}, finalized after clear: {joined:?}",
+        );
+        assert!(
+            joined.contains("lambda mu"),
+            "finalize must preserve the un-emitted source-line suffix after clear_queue; emitted before clear: {first_emit:?}, finalized after clear: {joined:?}",
+        );
+        assert!(
+            remaining.iter().any(|line| line.contains("tail line")),
+            "ordinary mutable tail should still flush on finalize after clear_queue; got {remaining:?}",
+        );
+    }
+
+    #[test]
+    fn trim_rendered_prefix_preserves_suffix_metadata() {
+        let line = HyperlinkLine {
+            line: vec!["alpha ".into(), "beta".bold(), " gamma".into()].into(),
+            hyperlinks: vec![TerminalHyperlink {
+                columns: 6..10,
+                destination: "https://example.com".to_string(),
+            }],
+        };
+
+        let trimmed = trim_rendered_prefix(vec![line], &[HyperlinkLine::from("alpha ")]);
+
+        assert_eq!(
+            hyperlink_lines_to_plain_strings(&trimmed),
+            vec!["beta gamma"]
+        );
+        assert_eq!(trimmed[0].hyperlinks[0].columns, 0..4);
+        assert_eq!(trimmed[0].hyperlinks[0].destination, "https://example.com");
+        assert!(
+            trimmed[0].line.spans[0]
+                .style
+                .add_modifier
+                .contains(ratatui::style::Modifier::BOLD),
+            "expected trimmed suffix to preserve span styling",
         );
     }
 }
