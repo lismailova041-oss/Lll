@@ -357,6 +357,12 @@ impl ThreadHistoryBuilder {
                     ThreadItem::from(payload.item.clone()),
                 );
             }
+            codex_protocol::items::TurnItem::McpToolCall(_) => {
+                self.upsert_item_in_turn_id(
+                    &payload.turn_id,
+                    ThreadItem::from(payload.item.clone()),
+                );
+            }
             codex_protocol::items::TurnItem::UserMessage(_)
             | codex_protocol::items::TurnItem::HookPrompt(_)
             | codex_protocol::items::TurnItem::AgentMessage(_)
@@ -365,7 +371,6 @@ impl ThreadHistoryBuilder {
             | codex_protocol::items::TurnItem::ImageView(_)
             | codex_protocol::items::TurnItem::ImageGeneration(_)
             | codex_protocol::items::TurnItem::FileChange(_)
-            | codex_protocol::items::TurnItem::McpToolCall(_)
             | codex_protocol::items::TurnItem::ContextCompaction(_) => {}
         }
     }
@@ -519,6 +524,14 @@ impl ThreadHistoryBuilder {
     }
 
     fn handle_mcp_tool_call_begin(&mut self, payload: &McpToolCallBeginEvent) {
+        // The canonical started item carries app identity that this deprecated event cannot.
+        let items = &mut self.ensure_turn().items;
+        let existing_item_index = items.iter().position(|item| item.id() == payload.call_id);
+        if existing_item_index
+            .is_some_and(|index| matches!(&items[index], ThreadItem::McpToolCall { .. }))
+        {
+            return;
+        }
         let item = ThreadItem::McpToolCall {
             id: payload.call_id.clone(),
             server: payload.invocation.server.clone(),
@@ -529,13 +542,18 @@ impl ThreadHistoryBuilder {
                 .arguments
                 .clone()
                 .unwrap_or(serde_json::Value::Null),
+            connector_id: None,
             mcp_app_resource_uri: payload.mcp_app_resource_uri.clone(),
             plugin_id: payload.plugin_id.clone(),
             result: None,
             error: None,
             duration_ms: None,
         };
-        self.upsert_item_in_current_turn(item);
+        if let Some(index) = existing_item_index {
+            items[index] = item;
+        } else {
+            items.push(item);
+        }
     }
 
     fn handle_mcp_tool_call_end(&mut self, payload: &McpToolCallEndEvent) {
@@ -571,6 +589,7 @@ impl ThreadHistoryBuilder {
                 .arguments
                 .clone()
                 .unwrap_or(serde_json::Value::Null),
+            connector_id: payload.connector_id.clone(),
             mcp_app_resource_uri: payload.mcp_app_resource_uri.clone(),
             plugin_id: payload.plugin_id.clone(),
             result,
@@ -1224,6 +1243,8 @@ mod tests {
     use codex_protocol::ThreadId;
     use codex_protocol::dynamic_tools::DynamicToolCallOutputContentItem as CoreDynamicToolCallOutputContentItem;
     use codex_protocol::items::HookPromptFragment as CoreHookPromptFragment;
+    use codex_protocol::items::McpToolCallItem as CoreMcpToolCallItem;
+    use codex_protocol::items::McpToolCallStatus as CoreMcpToolCallStatus;
     use codex_protocol::items::TurnItem as CoreTurnItem;
     use codex_protocol::items::UserMessageItem as CoreUserMessageItem;
     use codex_protocol::items::build_hook_prompt_message;
@@ -1410,7 +1431,7 @@ mod tests {
     }
 
     #[test]
-    fn ignores_non_plan_item_lifecycle_events() {
+    fn ignores_user_message_item_lifecycle_events() {
         let turn_id = "turn-1";
         let thread_id = ThreadId::new();
         let events = vec![
@@ -1465,6 +1486,67 @@ mod tests {
                     text_elements: Vec::new(),
                 }],
             }
+        );
+    }
+
+    #[test]
+    fn active_turn_snapshot_preserves_started_mcp_connector_id() {
+        let turn_id = "turn-1";
+        let call_id = "mcp-1";
+        let arguments = serde_json::json!({"title":"Planning"});
+        let invocation = McpInvocation {
+            server: "codex_apps".into(),
+            tool: "calendar_create_event".into(),
+            arguments: Some(arguments.clone()),
+        };
+        let mut builder = ThreadHistoryBuilder::new();
+        builder.handle_event(&EventMsg::TurnStarted(TurnStartedEvent {
+            turn_id: turn_id.into(),
+            trace_id: None,
+            started_at: None,
+            model_context_window: None,
+            collaboration_mode_kind: Default::default(),
+        }));
+        builder.handle_event(&EventMsg::ItemStarted(ItemStartedEvent {
+            thread_id: ThreadId::new(),
+            turn_id: turn_id.into(),
+            item: CoreTurnItem::McpToolCall(CoreMcpToolCallItem {
+                id: call_id.into(),
+                server: invocation.server.clone(),
+                tool: invocation.tool.clone(),
+                arguments: arguments.clone(),
+                connector_id: Some("calendar".into()),
+                mcp_app_resource_uri: None,
+                plugin_id: None,
+                status: CoreMcpToolCallStatus::InProgress,
+                result: None,
+                error: None,
+                duration: None,
+            }),
+            started_at_ms: 0,
+        }));
+        builder.handle_event(&EventMsg::McpToolCallBegin(McpToolCallBeginEvent {
+            call_id: call_id.into(),
+            invocation,
+            mcp_app_resource_uri: None,
+            plugin_id: None,
+        }));
+
+        assert_eq!(
+            builder.active_turn_snapshot().expect("active turn").items,
+            vec![ThreadItem::McpToolCall {
+                id: call_id.into(),
+                server: "codex_apps".into(),
+                tool: "calendar_create_event".into(),
+                status: McpToolCallStatus::InProgress,
+                arguments,
+                connector_id: Some("calendar".into()),
+                mcp_app_resource_uri: None,
+                plugin_id: None,
+                result: None,
+                error: None,
+                duration_ms: None,
+            }]
         );
     }
 
@@ -2022,6 +2104,7 @@ mod tests {
                     tool: "lookup".into(),
                     arguments: Some(serde_json::json!({"id":"123"})),
                 },
+                connector_id: None,
                 mcp_app_resource_uri: None,
                 plugin_id: None,
                 duration: Duration::from_millis(8),
@@ -2072,6 +2155,7 @@ mod tests {
                 tool: "lookup".into(),
                 status: McpToolCallStatus::Failed,
                 arguments: serde_json::json!({"id":"123"}),
+                connector_id: None,
                 mcp_app_resource_uri: None,
                 plugin_id: None,
                 result: None,
@@ -2100,6 +2184,7 @@ mod tests {
                     tool: "lookup".into(),
                     arguments: Some(serde_json::json!({"id":"123"})),
                 },
+                connector_id: Some("calendar".into()),
                 mcp_app_resource_uri: Some("ui://widget/lookup.html".into()),
                 plugin_id: Some("sample@test".into()),
                 duration: Duration::from_millis(8),
@@ -2131,6 +2216,7 @@ mod tests {
                 tool: "lookup".into(),
                 status: McpToolCallStatus::Completed,
                 arguments: serde_json::json!({"id":"123"}),
+                connector_id: Some("calendar".into()),
                 mcp_app_resource_uri: Some("ui://widget/lookup.html".into()),
                 plugin_id: Some("sample@test".into()),
                 result: Some(Box::new(McpToolCallResult {

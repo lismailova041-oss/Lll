@@ -1114,8 +1114,36 @@ async fn plugin_mcp_tool_call_request_meta_includes_plugin_id() {
     );
 }
 
+#[test]
+fn mcp_tool_call_item_metadata_only_trusts_codex_apps_identity() {
+    let metadata = approval_metadata(
+        Some("asdk_app_0123456789abcdef0123456789abcdef"),
+        /*connector_name*/ None,
+        /*connector_description*/ None,
+        /*tool_title*/ None,
+        /*tool_description*/ None,
+    );
+
+    assert_eq!(
+        McpToolCallItemMetadata::from_tool_metadata(CODEX_APPS_MCP_SERVER_NAME, Some(&metadata),),
+        McpToolCallItemMetadata {
+            connector_id: Some("asdk_app_0123456789abcdef0123456789abcdef".to_string()),
+            mcp_app_resource_uri: None,
+            plugin_id: None,
+        }
+    );
+    assert_eq!(
+        McpToolCallItemMetadata::from_tool_metadata("custom_server", Some(&metadata)),
+        McpToolCallItemMetadata {
+            connector_id: None,
+            mcp_app_resource_uri: None,
+            plugin_id: None,
+        }
+    );
+}
+
 #[tokio::test]
-async fn mcp_tool_call_item_includes_plugin_id() {
+async fn mcp_tool_call_item_includes_plugin_id_and_connector_id() {
     let (session, turn_context, rx_event) = make_session_and_context_with_rx().await;
 
     notify_mcp_tool_call_started(
@@ -1123,11 +1151,12 @@ async fn mcp_tool_call_item_includes_plugin_id() {
         &turn_context,
         "call-plugin",
         McpInvocation {
-            server: "sample".to_string(),
+            server: CODEX_APPS_MCP_SERVER_NAME.to_string(),
             tool: "echo".to_string(),
             arguments: None,
         },
         McpToolCallItemMetadata {
+            connector_id: Some("asdk_app_0123456789abcdef0123456789abcdef".to_string()),
             mcp_app_resource_uri: None,
             plugin_id: Some("sample@test".to_string()),
         },
@@ -1145,6 +1174,10 @@ async fn mcp_tool_call_item_includes_plugin_id() {
         panic!("expected MCP tool call item");
     };
 
+    assert_eq!(
+        item.connector_id.as_deref(),
+        Some("asdk_app_0123456789abcdef0123456789abcdef")
+    );
     assert_eq!(item.plugin_id.as_deref(), Some("sample@test"));
 }
 
