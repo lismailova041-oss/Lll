@@ -389,6 +389,57 @@ async fn enqueue_primary_thread_session_replays_turns_before_initial_prompt_subm
 }
 
 #[tokio::test]
+async fn enqueue_primary_thread_session_orders_replay_after_queued_history() -> Result<()> {
+    let (mut app, mut app_event_rx, _op_rx) = make_test_app_with_channels().await;
+    enable_terminal_resize_reflow(&mut app);
+    app.app_event_tx.send(AppEvent::InsertHistoryCell(Box::new(
+        PlainHistoryCell::new(vec![Line::from("startup warning")]),
+    )));
+
+    app.enqueue_primary_thread_session(
+        test_thread_session(ThreadId::new(), test_path_buf("/tmp/project")),
+        vec![test_turn("turn-1", TurnStatus::Completed, Vec::new())],
+    )
+    .await?;
+
+    let events = std::iter::from_fn(|| app_event_rx.try_recv().ok()).collect::<Vec<_>>();
+    let warning = events
+        .iter()
+        .position(|event| match event {
+            AppEvent::InsertHistoryCell(cell) => {
+                lines_to_single_string(&cell.transcript_lines(/*width*/ 80))
+                    .contains("startup warning")
+            }
+            _ => false,
+        })
+        .expect("queued warning");
+    let begin = events
+        .iter()
+        .position(|event| matches!(event, AppEvent::BeginHistoryReplay))
+        .expect("replay start");
+    let header = events
+        .iter()
+        .position(|event| {
+            matches!(
+                event,
+                AppEvent::InsertHistoryCell(cell)
+                    if cell.as_any().is::<history_cell::SessionInfoCell>()
+            )
+        })
+        .expect("session header");
+    let end = events
+        .iter()
+        .position(|event| matches!(event, AppEvent::EndHistoryReplay))
+        .expect("replay end");
+
+    assert!(warning < begin);
+    assert!(begin < header);
+    assert!(header < end);
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn reset_thread_event_state_aborts_listener_tasks() {
     struct NotifyOnDrop(Option<tokio::sync::oneshot::Sender<()>>);
 
@@ -4289,65 +4340,230 @@ async fn uncapped_resize_reflow_renders_all_cells_under_row_limit() {
 }
 
 #[tokio::test]
-async fn initial_replay_buffer_keeps_recent_rows_when_row_cap_present() {
+async fn history_replay_activates_without_row_cap() {
     let (mut app, _rx, _op_rx) = make_test_app_with_channels().await;
     enable_terminal_resize_reflow(&mut app);
-    app.config.terminal_resize_reflow.max_rows = TerminalResizeReflowMaxRows::Limit(3);
+    app.config.terminal_resize_reflow.max_rows = TerminalResizeReflowMaxRows::Disabled;
+    app.transcript_cells = vec![plain_line_cell("existing")];
+    app.has_emitted_history_lines = true;
 
-    app.begin_initial_history_replay_buffer();
-    for index in 0..5 {
-        App::buffer_initial_history_replay_display_lines(
-            app.initial_history_replay_buffer
-                .as_mut()
-                .expect("initial replay buffer active"),
-            vec![Line::from(format!("line {index}")).into()],
-            /*max_rows*/ 3,
-        );
-    }
+    app.begin_history_replay();
 
-    let buffer = app
+    let replay = app
         .initial_history_replay_buffer
         .as_ref()
-        .expect("initial replay buffer should remain active");
-    assert_eq!(
-        buffer
-            .retained_lines
-            .iter()
-            .map(rendered_line_text)
-            .collect::<Vec<_>>(),
-        vec![
-            "line 2".to_string(),
-            "line 3".to_string(),
-            "line 4".to_string(),
-        ]
+        .expect("history replay");
+    assert_eq!(replay.source_start, 1);
+    assert!(replay.had_emitted_history_lines);
+}
+
+#[tokio::test]
+async fn capped_history_replay_excludes_preserved_header_from_source_render() {
+    let (mut app, _rx, _op_rx) = make_test_app_with_channels().await;
+    app.config.terminal_resize_reflow.max_rows = TerminalResizeReflowMaxRows::Limit(1);
+    let session = ThreadSessionState {
+        thread_id: ThreadId::new(),
+        forked_from_id: None,
+        fork_parent_title: None,
+        thread_name: None,
+        model: "gpt-test".to_string(),
+        model_provider_id: "test-provider".to_string(),
+        service_tier: None,
+        approval_policy: AskForApproval::Never,
+        approvals_reviewer: ApprovalsReviewer::User,
+        permission_profile: PermissionProfile::read_only(),
+        active_permission_profile: None,
+        cwd: test_path_buf("/tmp/project").abs(),
+        runtime_workspace_roots: Vec::new(),
+        instruction_source_paths: Vec::new(),
+        reasoning_effort: None,
+        collaboration_mode: None,
+        personality: None,
+        message_history: None,
+        network_proxy: None,
+        rollout_path: Some(PathBuf::new()),
+    };
+    let header = Arc::new(new_session_info(
+        app.chat_widget.config_ref(),
+        app.chat_widget.current_model(),
+        &session,
+        /*is_first_event*/ false,
+        /*tooltip_override*/ None,
+        /*auth_plan*/ None,
+        /*show_fast_status*/ false,
+    ));
+    let tail = plain_line_cell("tail");
+    let mut expected = header
+        .display_hyperlink_lines_for_mode(/*width*/ 80, app.chat_widget.history_render_mode());
+    expected.extend(tail.display_hyperlink_lines_for_mode(
+        /*width*/ 80,
+        app.chat_widget.history_render_mode(),
+    ));
+    app.transcript_cells = vec![header.clone(), tail];
+
+    let rendered = app.render_history_replay_lines(
+        InitialHistoryReplayBuffer {
+            source_start: 1,
+            awaiting_session_header: false,
+            preserved_session_header: Some(header),
+            had_emitted_history_lines: false,
+        },
+        /*terminal_width*/ 80,
+    );
+
+    assert_eq!(rendered, expected);
+}
+
+#[tokio::test]
+async fn history_replay_preserves_separator_after_session_header_snapshot() {
+    let (mut app, _rx, _op_rx) = make_test_app_with_channels().await;
+    app.config.terminal_resize_reflow.max_rows = TerminalResizeReflowMaxRows::Disabled;
+    app.transcript_cells = vec![
+        plain_line_cell("session header"),
+        plain_line_cell("first message"),
+        plain_line_cell("second message"),
+    ];
+
+    let header = app.transcript_cells[0].clone();
+    let rendered = app
+        .render_history_replay_lines(
+            InitialHistoryReplayBuffer {
+                source_start: 1,
+                awaiting_session_header: false,
+                preserved_session_header: Some(header),
+                had_emitted_history_lines: false,
+            },
+            /*terminal_width*/ 80,
+        )
+        .iter()
+        .map(rendered_line_text)
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    assert_app_snapshot!(
+        "history_replay_preserves_separator_after_session_header",
+        rendered,
     );
 }
 
 #[tokio::test]
-async fn thread_switch_replay_buffer_uses_transcript_tail_mode_when_row_cap_present() {
+async fn history_replay_uses_pet_reserved_width() {
     let (mut app, _rx, _op_rx) = make_test_app_with_channels().await;
-    enable_terminal_resize_reflow(&mut app);
-    app.config.terminal_resize_reflow.max_rows = TerminalResizeReflowMaxRows::Limit(3);
+    app.chat_widget
+        .set_pet_image_support_for_tests(crate::pets::PetImageSupport::Supported(
+            crate::pets::ImageProtocol::Kitty,
+        ));
+    app.chat_widget
+        .install_test_ambient_pet_for_tests(/*animations_enabled*/ false);
+    let cell = plain_line_cell("one two three four five six seven eight nine ten");
+    let width = app.chat_widget.history_wrap_width(/*width*/ 40);
+    let expected =
+        cell.display_hyperlink_lines_for_mode(width, app.chat_widget.history_render_mode());
+    app.transcript_cells = vec![cell];
 
-    app.begin_thread_switch_history_replay_buffer();
+    let rendered = app.render_history_replay_lines(
+        InitialHistoryReplayBuffer {
+            source_start: 0,
+            awaiting_session_header: false,
+            preserved_session_header: None,
+            had_emitted_history_lines: false,
+        },
+        /*terminal_width*/ 40,
+    );
 
-    let buffer = app
-        .initial_history_replay_buffer
-        .as_ref()
-        .expect("thread switch replay buffer should be active");
-    assert!(buffer.render_from_transcript_tail);
-    assert!(buffer.retained_lines.is_empty());
+    assert_eq!(rendered, expected);
 }
 
 #[tokio::test]
-async fn thread_switch_replay_buffer_is_disabled_without_row_cap() {
+async fn history_replay_preserves_emitted_state_after_empty_suffix() {
+    let (mut app, _rx, _op_rx) = make_test_app_with_channels().await;
+    let header = plain_line_cell("session header");
+    let empty: Arc<dyn HistoryCell> = Arc::new(PlainHistoryCell::new(Vec::new()));
+    app.transcript_cells = vec![header.clone(), empty];
+
+    let rendered = app.render_history_replay_lines(
+        InitialHistoryReplayBuffer {
+            source_start: 1,
+            awaiting_session_header: false,
+            preserved_session_header: Some(header.clone()),
+            had_emitted_history_lines: false,
+        },
+        /*terminal_width*/ 80,
+    );
+
+    assert_eq!(
+        rendered,
+        header.display_hyperlink_lines_for_mode(
+            /*width*/ 80,
+            app.chat_widget.history_render_mode(),
+        )
+    );
+    assert!(app.has_emitted_history_lines);
+}
+
+#[tokio::test]
+async fn history_replay_renders_preserved_header_at_final_width() {
+    let (mut app, _rx, _op_rx) = make_test_app_with_channels().await;
+    let session = test_thread_session(ThreadId::new(), test_path_buf("/tmp/project"));
+    let header: Arc<dyn HistoryCell> = Arc::new(new_session_info(
+        app.chat_widget.config_ref(),
+        app.chat_widget.current_model(),
+        &session,
+        /*is_first_event*/ false,
+        /*tooltip_override*/ None,
+        /*auth_plan*/ None,
+        /*show_fast_status*/ false,
+    ));
+    let final_width = 32;
+    let expected =
+        header.display_hyperlink_lines_for_mode(final_width, app.chat_widget.history_render_mode());
+    assert_ne!(
+        expected,
+        header.display_hyperlink_lines_for_mode(
+            /*width*/ 80,
+            app.chat_widget.history_render_mode(),
+        )
+    );
+    app.transcript_cells = vec![header.clone()];
+
+    let rendered = app.render_history_replay_lines(
+        InitialHistoryReplayBuffer {
+            source_start: 1,
+            awaiting_session_header: false,
+            preserved_session_header: Some(header),
+            had_emitted_history_lines: false,
+        },
+        final_width,
+    );
+
+    assert_eq!(rendered, expected);
+}
+
+#[tokio::test]
+async fn history_replay_defers_resize_and_consolidation_reflows() {
     let (mut app, _rx, _op_rx) = make_test_app_with_channels().await;
     enable_terminal_resize_reflow(&mut app);
     app.config.terminal_resize_reflow.max_rows = TerminalResizeReflowMaxRows::Disabled;
+    app.transcript_reflow
+        .schedule_debounced(/*target_width*/ Some(118));
+    assert!(app.transcript_reflow.has_pending_reflow());
 
-    app.begin_thread_switch_history_replay_buffer();
+    app.begin_history_replay();
+    let frame_requester = crate::tui::FrameRequester::test_dummy();
 
-    assert!(app.initial_history_replay_buffer.is_none());
+    assert!(!app.transcript_reflow.has_pending_reflow());
+    app.transcript_reflow
+        .schedule_debounced(/*target_width*/ Some(118));
+    assert!(app.absorb_reflow_into_history_replay());
+    assert!(!app.transcript_reflow.has_pending_reflow());
+    assert!(!app.handle_draw_size_change(
+        ratatui::layout::Size::new(/*width*/ 118, /*height*/ 24),
+        ratatui::layout::Size::new(/*width*/ 118, /*height*/ 35),
+        &frame_requester,
+    ));
+
+    assert!(!app.transcript_reflow.has_pending_reflow());
+    assert!(app.initial_history_replay_buffer.is_some());
 }
 
 #[tokio::test]

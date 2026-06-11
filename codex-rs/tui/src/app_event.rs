@@ -596,17 +596,13 @@ pub(crate) enum AppEvent {
         result: Result<SkillsListResponse, String>,
     },
 
-    /// Begin buffering initial resume replay rows before they are written to scrollback.
-    BeginInitialHistoryReplayBuffer,
-
-    /// Begin buffering thread-switch replay cells so the final scrollback write can reuse the
-    /// resize-reflow tail renderer.
-    BeginThreadSwitchHistoryReplayBuffer,
-
     InsertHistoryCell(Box<dyn HistoryCell>),
 
-    /// Finish buffering initial resume replay after all replay events have been queued.
-    EndInitialHistoryReplayBuffer,
+    /// Start deferring replay history at this exact point in the app-event queue.
+    BeginHistoryReplay,
+
+    /// Render deferred history after all resume or thread-switch replay events have been queued.
+    EndHistoryReplay,
 
     /// Replace the contiguous run of streaming `AgentMessageCell`s at the end of
     /// the transcript with a single `AgentMarkdownCell` that stores the raw

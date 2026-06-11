@@ -486,10 +486,13 @@ struct SessionSummary {
     resume_hint: Option<String>,
 }
 
-#[derive(Debug, Default)]
-struct InitialHistoryReplayBuffer {
-    retained_lines: VecDeque<crate::terminal_hyperlinks::HyperlinkLine>,
-    render_from_transcript_tail: bool,
+/// Marks replay whose terminal writes are deferred until `transcript_cells` is complete.
+#[derive(Debug)]
+pub(super) struct InitialHistoryReplayBuffer {
+    source_start: usize,
+    awaiting_session_header: bool,
+    preserved_session_header: Option<Arc<dyn HistoryCell>>,
+    had_emitted_history_lines: bool,
 }
 
 pub(crate) struct App {

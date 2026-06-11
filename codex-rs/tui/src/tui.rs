@@ -59,7 +59,11 @@ mod frame_requester;
 #[cfg(unix)]
 mod job_control;
 mod keyboard_modes;
+mod replay_clear;
 mod terminal_stderr;
+
+use self::replay_clear::ReplayClearState;
+use self::replay_clear::run_synchronized_draw;
 
 /// Target frame interval for UI redraw scheduling.
 pub(crate) const TARGET_FRAME_INTERVAL: Duration = frame_rate_limiter::MIN_FRAME_INTERVAL;
@@ -523,6 +527,8 @@ pub struct Tui {
     suspend_context: SuspendContext,
     // True when overlay alt-screen UI is active
     alt_screen_active: Arc<AtomicBool>,
+    // Rebuilds clear the terminal inside the next synchronized draw before replaying history.
+    replay_clear: ReplayClearState,
     // True when terminal/tab is focused; updated internally from crossterm events
     terminal_focused: Arc<AtomicBool>,
     enhanced_keys_supported: bool,
@@ -579,6 +585,7 @@ impl Tui {
             #[cfg(unix)]
             suspend_context: SuspendContext::new(),
             alt_screen_active: Arc::new(AtomicBool::new(false)),
+            replay_clear: ReplayClearState::default(),
             terminal_focused: Arc::new(AtomicBool::new(true)),
             enhanced_keys_supported,
             notification_backend: Some(detect_backend(NotificationMethod::default())),
@@ -613,6 +620,10 @@ impl Tui {
 
     pub fn is_alt_screen_active(&self) -> bool {
         self.alt_screen_active.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn request_terminal_replay_clear(&mut self) {
+        self.replay_clear.request();
     }
 
     // Drop crossterm EventStream to avoid stdin conflicts with other processes.
@@ -793,6 +804,20 @@ impl Tui {
         self.pending_history_lines.clear();
     }
 
+    fn clear_terminal_for_replay(&mut self) -> Result<()> {
+        if self.is_alt_screen_active() {
+            self.terminal.clear_visible_screen()?;
+        } else {
+            self.terminal.clear_scrollback_and_visible_screen_ansi()?;
+        }
+        let mut area = self.terminal.viewport_area;
+        if area.y > 0 {
+            area.y = 0;
+            self.terminal.set_viewport_area(area);
+        }
+        Ok(())
+    }
+
     /// Resize the inline viewport for the resize-reflow path.
     ///
     /// Unlike the legacy draw path, this path does not scroll rows above the viewport when the
@@ -877,14 +902,23 @@ impl Tui {
 
         // Precompute any viewport updates that need a cursor-position query before entering
         // the synchronized update, to avoid racing with the event reader.
-        let mut pending_viewport_area = self.pending_viewport_area()?;
+        let mut pending_viewport_area = if self.replay_clear.is_pending() {
+            None
+        } else {
+            self.pending_viewport_area()?
+        };
 
         ensure_virtual_terminal_processing()?;
 
-        stdout().sync_update(|_| {
+        let mut replay_clear = self.replay_clear.begin_draw();
+        let result = run_synchronized_draw(&mut stdout(), |_| {
             #[cfg(unix)]
             if let Some(prepared) = prepared_resume.take() {
                 prepared.apply(&mut self.terminal)?;
+            }
+
+            if replay_clear.requested() {
+                self.clear_terminal_for_replay()?;
             }
 
             let terminal = &mut self.terminal;
@@ -917,6 +951,7 @@ impl Tui {
                 &mut self.pending_history_lines,
                 self.is_zellij,
             )?;
+            replay_clear.commit_replay();
 
             // Update the y position for suspending so Ctrl-Z can place the cursor correctly.
             #[cfg(unix)]
@@ -935,7 +970,9 @@ impl Tui {
             terminal.draw(|frame| {
                 draw_fn(frame);
             })
-        })?
+        });
+        self.replay_clear.finish_draw(replay_clear);
+        result
     }
 
     pub fn draw_ambient_pet_image(
@@ -1013,10 +1050,15 @@ impl Tui {
 
         ensure_virtual_terminal_processing()?;
 
-        stdout().sync_update(|_| {
+        let mut replay_clear = self.replay_clear.begin_draw();
+        let result = run_synchronized_draw(&mut stdout(), |_| {
             #[cfg(unix)]
             if let Some(prepared) = prepared_resume.take() {
                 prepared.apply(&mut self.terminal)?;
+            }
+
+            if replay_clear.requested() {
+                self.clear_terminal_for_replay()?;
             }
 
             let terminal = &mut self.terminal;
@@ -1027,6 +1069,7 @@ impl Tui {
                 &mut self.pending_history_lines,
                 self.is_zellij,
             )?;
+            replay_clear.commit_replay();
 
             if needs_full_repaint {
                 terminal.invalidate_viewport();
@@ -1049,7 +1092,9 @@ impl Tui {
             terminal.draw(|frame| {
                 draw_fn(frame);
             })
-        })?
+        });
+        self.replay_clear.finish_draw(replay_clear);
+        result
     }
 
     fn pending_viewport_area(&mut self) -> Result<Option<Rect>> {

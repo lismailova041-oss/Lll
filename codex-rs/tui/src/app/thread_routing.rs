@@ -1113,18 +1113,16 @@ impl App {
         self.activate_thread_channel(thread_id).await;
         self.chat_widget
             .set_initial_user_message_submit_suppressed(/*suppressed*/ true);
-        self.chat_widget.handle_thread_session(session);
         let should_buffer_initial_replay =
             self.terminal_resize_reflow_enabled() && !turns.is_empty();
         if should_buffer_initial_replay {
-            self.app_event_tx
-                .send(AppEvent::BeginInitialHistoryReplayBuffer);
+            self.app_event_tx.send(AppEvent::BeginHistoryReplay);
         }
+        self.chat_widget.handle_thread_session(session);
         self.chat_widget
             .replay_thread_turns(turns, ReplayKind::ResumeInitialMessages);
         if should_buffer_initial_replay {
-            self.app_event_tx
-                .send(AppEvent::EndInitialHistoryReplayBuffer);
+            self.app_event_tx.send(AppEvent::EndHistoryReplay);
         }
         let pending = std::mem::take(&mut self.pending_primary_events);
         for pending_event in pending {
@@ -1308,8 +1306,7 @@ impl App {
         let should_buffer_replay = self.terminal_resize_reflow_enabled()
             && (!snapshot.turns.is_empty() || !snapshot.events.is_empty());
         if should_buffer_replay {
-            self.app_event_tx
-                .send(AppEvent::BeginThreadSwitchHistoryReplayBuffer);
+            self.app_event_tx.send(AppEvent::BeginHistoryReplay);
         }
         let suppress_replay_notices =
             replay_filter::snapshot_has_pending_interactive_request(&snapshot);
@@ -1337,8 +1334,7 @@ impl App {
             self.handle_thread_event_replay(event);
         }
         if should_buffer_replay {
-            self.app_event_tx
-                .send(AppEvent::EndInitialHistoryReplayBuffer);
+            self.app_event_tx.send(AppEvent::EndHistoryReplay);
         }
         self.chat_widget
             .set_queue_autosend_suppressed(/*suppressed*/ false);
