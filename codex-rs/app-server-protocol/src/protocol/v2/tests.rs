@@ -2250,6 +2250,7 @@ fn automatic_approval_review_deserializes_aborted_status() {
             risk_level: None,
             user_authorization: None,
             rationale: None,
+            denial_kind: None,
         }
     );
 }
