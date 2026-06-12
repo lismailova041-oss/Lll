@@ -39,6 +39,8 @@ use codex_utils_absolute_path::AbsolutePathBuf;
 use pretty_assertions::assert_eq;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
 use std::path::Path;
 use tempfile::tempdir;
 use toml::Value as TomlValue;
@@ -3022,6 +3024,37 @@ wire_api = "responses"
         );
     }
 
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symlinked_project_config_is_loaded() -> std::io::Result<()> {
+    let tmp = tempdir()?;
+    let project_root = tmp.path().join("project");
+    let dot_codex = project_root.join(".codex");
+    let codex_home = tmp.path().join("home");
+    let config_target = project_root.join("project-config.toml");
+    tokio::fs::create_dir_all(&dot_codex).await?;
+    tokio::fs::create_dir_all(&codex_home).await?;
+    tokio::fs::write(project_root.join(".git"), "gitdir: here").await?;
+    tokio::fs::write(&config_target, "model = \"symlink-model\"\n").await?;
+    symlink("../project-config.toml", dot_codex.join(CONFIG_TOML_FILE))?;
+    make_config_for_test(
+        &codex_home,
+        &project_root,
+        TrustLevel::Trusted,
+        /*project_root_markers*/ None,
+    )
+    .await?;
+
+    let config = ConfigBuilder::default()
+        .codex_home(codex_home)
+        .fallback_cwd(Some(project_root))
+        .build()
+        .await?;
+
+    assert_eq!(config.model.as_deref(), Some("symlink-model"));
     Ok(())
 }
 
