@@ -56,6 +56,11 @@ use super::prompt::build_guardian_prompt_items_with_parent_turn;
 use super::prompt::guardian_policy_prompt;
 use super::prompt::guardian_policy_prompt_with_config;
 
+mod eager_compaction;
+
+use eager_compaction::GuardianEagerCompaction;
+use eager_compaction::GuardianEagerCompactionOutcome;
+
 const GUARDIAN_INTERRUPT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Debug)]
 pub(crate) enum GuardianReviewSessionOutcome {
@@ -100,6 +105,7 @@ struct GuardianReviewSession {
     cancel_token: CancellationToken,
     reuse_key: GuardianReviewSessionReuseKey,
     review_lock: Semaphore,
+    eager_compaction: GuardianEagerCompaction,
     state: Mutex<GuardianReviewState>,
 }
 
@@ -210,6 +216,7 @@ pub(crate) fn prompt_cache_key_override_for_review_session(
 impl GuardianReviewSession {
     async fn shutdown(&self) {
         self.cancel_token.cancel();
+        self.wait_for_eager_compaction().await;
         let _ = self.codex.shutdown_and_wait().await;
     }
 
@@ -224,24 +231,25 @@ impl GuardianReviewSession {
         self.state.lock().await.last_committed_fork_snapshot.clone()
     }
 
-    async fn refresh_last_committed_fork_snapshot(&self) {
-        match load_rollout_items_for_fork(&self.codex.session).await {
-            Ok(Some(items)) if !items.is_empty() => {
-                let mut state = self.state.lock().await;
-                let prior_review_count = state.prior_review_count;
-                let last_reviewed_transcript_cursor = state.last_reviewed_transcript_cursor;
-                state.last_committed_fork_snapshot = Some(GuardianReviewForkSnapshot {
-                    initial_history: InitialHistory::Forked(items),
-                    prior_review_count,
-                    last_reviewed_transcript_cursor,
-                });
-            }
-            Ok(Some(_)) => {}
-            Ok(None) => {}
+    async fn refresh_last_committed_fork_snapshot(&self) -> Option<GuardianReviewForkSnapshot> {
+        let items = match load_rollout_items_for_fork(&self.codex.session).await {
+            Ok(Some(items)) if !items.is_empty() => items,
+            Ok(_) => return None,
             Err(err) => {
                 warn!("failed to refresh guardian trunk rollout snapshot: {err}");
+                return None;
             }
-        }
+        };
+        let mut state = self.state.lock().await;
+        let prior_review_count = state.prior_review_count;
+        let last_reviewed_transcript_cursor = state.last_reviewed_transcript_cursor;
+        let snapshot = GuardianReviewForkSnapshot {
+            initial_history: InitialHistory::Forked(items),
+            prior_review_count,
+            last_reviewed_transcript_cursor,
+        };
+        state.last_committed_fork_snapshot = Some(snapshot.clone());
+        Some(snapshot)
     }
 }
 
@@ -403,18 +411,61 @@ impl GuardianReviewSessionManager {
             .await;
         }
 
-        let trunk_guard = match trunk.review_lock.try_acquire() {
-            Ok(trunk_guard) => trunk_guard,
-            Err(_) => {
-                return Box::pin(self.run_ephemeral_review(
-                    params,
-                    next_reuse_key,
-                    deadline,
-                    trunk.fork_snapshot().await,
-                ))
-                .await;
+        let eager_compaction_guard = match run_before_review_deadline(
+            deadline,
+            params.external_cancel.as_ref(),
+            trunk.wait_for_eager_compaction(),
+        )
+        .await
+        {
+            Ok(guard) => guard,
+            Err(outcome) => {
+                return (outcome, GuardianReviewAnalyticsResult::without_session());
             }
         };
+        if *eager_compaction_guard == GuardianEagerCompactionOutcome::DiscardSession {
+            let review_session = self.remove_trunk_if_current(&trunk).await;
+            drop(eager_compaction_guard);
+            if let Some(review_session) = review_session {
+                review_session.shutdown_in_background();
+            }
+            return Box::pin(self.run_ephemeral_review(
+                params,
+                next_reuse_key,
+                deadline,
+                /*fork_snapshot*/ None,
+            ))
+            .await;
+        }
+        // Hold the maintenance latch until review ownership is decided.
+        let state = self.state.lock().await;
+        let trunk_pointer_is_current = state
+            .trunk
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &trunk));
+        let trunk_guard = if trunk_pointer_is_current {
+            trunk.review_lock.try_acquire().ok()
+        } else {
+            None
+        };
+        let Some(trunk_guard) = trunk_guard else {
+            drop(state);
+            drop(eager_compaction_guard);
+            let fork_snapshot = if trunk_pointer_is_current {
+                trunk.fork_snapshot().await
+            } else {
+                None
+            };
+            return Box::pin(self.run_ephemeral_review(
+                params,
+                next_reuse_key,
+                deadline,
+                fork_snapshot,
+            ))
+            .await;
+        };
+        drop(state);
+        drop(eager_compaction_guard);
 
         let guardian_session_kind = if spawned_trunk {
             GuardianReviewSessionKind::TrunkNew
@@ -428,15 +479,22 @@ impl GuardianReviewSessionManager {
             deadline,
         ))
         .await;
-        if keep_review_session && matches!(outcome, GuardianReviewSessionOutcome::Completed(_)) {
-            trunk.refresh_last_committed_fork_snapshot().await;
+        if keep_review_session
+            && matches!(outcome, GuardianReviewSessionOutcome::Completed(_))
+            && trunk.refresh_last_committed_fork_snapshot().await.is_some()
+        {
+            trunk.schedule_eager_compaction().await;
         }
-        drop(trunk_guard);
 
         if keep_review_session {
+            drop(trunk_guard);
             (outcome, analytics_result)
         } else {
-            if let Some(review_session) = self.remove_trunk_if_current(&trunk).await {
+            // Remove the trunk before releasing review ownership so another
+            // review cannot claim it between failure and removal.
+            let review_session = self.remove_trunk_if_current(&trunk).await;
+            drop(trunk_guard);
+            if let Some(review_session) = review_session {
                 review_session.shutdown_in_background();
             }
             (outcome, analytics_result)
@@ -454,6 +512,7 @@ impl GuardianReviewSessionManager {
             codex,
             cancel_token: CancellationToken::new(),
             review_lock: Semaphore::new(/*permits*/ 1),
+            eager_compaction: GuardianEagerCompaction::default(),
             state: Mutex::new(GuardianReviewState {
                 prior_review_count: 0,
                 last_reviewed_transcript_cursor: None,
@@ -477,6 +536,7 @@ impl GuardianReviewSessionManager {
                 codex,
                 cancel_token: CancellationToken::new(),
                 review_lock: Semaphore::new(/*permits*/ 1),
+                eager_compaction: GuardianEagerCompaction::default(),
                 state: Mutex::new(GuardianReviewState {
                     prior_review_count: 0,
                     last_reviewed_transcript_cursor: None,
@@ -631,6 +691,7 @@ async fn spawn_guardian_review_session(
         cancel_token,
         reuse_key,
         review_lock: Semaphore::new(/*permits*/ 1),
+        eager_compaction: GuardianEagerCompaction::default(),
         state: Mutex::new(GuardianReviewState {
             prior_review_count,
             last_reviewed_transcript_cursor: initial_transcript_cursor,
@@ -1100,6 +1161,7 @@ mod tests {
                 cancel_token: CancellationToken::new(),
                 reuse_key,
                 review_lock: Semaphore::new(/*permits*/ 1),
+                eager_compaction: GuardianEagerCompaction::default(),
                 state: Mutex::new(GuardianReviewState {
                     prior_review_count: 0,
                     last_reviewed_transcript_cursor: None,
@@ -1522,12 +1584,8 @@ mod tests {
             &params.spawn_config,
             params.parent_session.user_instructions().await,
         );
-        let manager = GuardianReviewSessionManager {
-            state: Arc::new(Mutex::new(GuardianReviewSessionState {
-                trunk: Some(Arc::new(review_session)),
-                ephemeral_reviews: Vec::new(),
-            })),
-        };
+        let manager = GuardianReviewSessionManager::default();
+        manager.state.lock().await.trunk = Some(Arc::new(review_session));
         drop(tx_event);
 
         let (outcome, _) = manager.run_review(params).await;
