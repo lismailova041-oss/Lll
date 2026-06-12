@@ -33,6 +33,7 @@ members = [
     "connectors",
     "config",
     "context-fragments",
+    "desktop-distribution",
     "shell-command",
     "shell-escalation",
     "skills",
@@ -165,6 +166,7 @@ codex-home = { path = "codex-home" }
 codex-config = { path = "config" }
 codex-connectors = { path = "connectors" }
 codex-context-fragments = { path = "context-fragments" }
+codex-desktop-distribution = { path = "desktop-distribution" }
 codex-core = { path = "core" }
 codex-core-api = { path = "core-api" }
 codex-core-plugins = { path = "core-plugins" }
@@ -368,6 +370,7 @@ rustls-native-certs = "0.8.3"
 rustls-pki-types = "1.14.0"
 schemars = "0.8.22"
 seccompiler = "0.5.0"
+security-framework = "3.5.1"
 semver = "1.0"
 sentry = "0.46.0"
 serde = "1"
