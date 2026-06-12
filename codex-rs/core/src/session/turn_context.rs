@@ -40,6 +40,7 @@ pub(crate) struct TurnEnvironment {
     pub(crate) environment_id: String,
     pub(crate) environment: Arc<Environment>,
     pub(crate) cwd: AbsolutePathBuf,
+    pub(crate) workspace_roots: Vec<AbsolutePathBuf>,
     pub(crate) shell: Option<shell::Shell>,
 }
 
@@ -48,8 +49,16 @@ impl TurnEnvironment {
         TurnEnvironmentSelection {
             environment_id: self.environment_id.clone(),
             cwd: self.cwd.clone(),
+            workspace_roots: self.workspace_roots.clone(),
         }
     }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RuntimeWorkspaceSnapshot {
+    pub(crate) cwd: AbsolutePathBuf,
+    pub(crate) workspace_roots: Vec<AbsolutePathBuf>,
+    pub(crate) permission_profile: PermissionProfile,
 }
 
 /// The context needed for a single turn of the thread.
@@ -126,11 +135,19 @@ impl TurnContext {
     }
 
     pub(crate) fn sandbox_policy(&self) -> SandboxPolicy {
-        compatibility_sandbox_policy_for_permission_profile(
+        self.sandbox_policy_for_permission_profile(
             &self.permission_profile,
             #[allow(deprecated)]
             &self.cwd,
         )
+    }
+
+    fn sandbox_policy_for_permission_profile(
+        &self,
+        permission_profile: &PermissionProfile,
+        cwd: &AbsolutePathBuf,
+    ) -> SandboxPolicy {
+        compatibility_sandbox_policy_for_permission_profile(permission_profile, cwd.as_path())
     }
 
     pub(crate) fn effective_reasoning_effort(&self) -> Option<ReasoningEffortConfig> {
@@ -288,13 +305,14 @@ impl TurnContext {
             .map_or_else(|| self.cwd.clone(), |path| self.cwd.join(path))
     }
 
-    pub(crate) fn file_system_sandbox_context(
+    pub(crate) fn file_system_sandbox_context_for_permission_profile(
         &self,
+        permission_profile: &PermissionProfile,
         additional_permissions: Option<AdditionalPermissionProfile>,
         cwd: &AbsolutePathBuf,
     ) -> FileSystemSandboxContext {
         let (base_file_system_sandbox_policy, base_network_sandbox_policy) =
-            self.permission_profile.to_runtime_permissions();
+            permission_profile.to_runtime_permissions();
         let file_system_sandbox_policy = effective_file_system_sandbox_policy(
             &base_file_system_sandbox_policy,
             additional_permissions.as_ref(),
@@ -304,7 +322,7 @@ impl TurnContext {
             additional_permissions.as_ref(),
         );
         let permissions = PermissionProfile::from_runtime_permissions_with_enforcement(
-            self.permission_profile.enforcement(),
+            permission_profile.enforcement(),
             &file_system_sandbox_policy,
             network_sandbox_policy,
         );
@@ -321,17 +339,29 @@ impl TurnContext {
     }
 
     fn non_legacy_file_system_sandbox_policy(&self) -> Option<FileSystemSandboxPolicy> {
+        self.non_legacy_file_system_sandbox_policy_for_permission_profile(
+            &self.permission_profile,
+            #[allow(deprecated)]
+            &self.cwd,
+        )
+    }
+
+    fn non_legacy_file_system_sandbox_policy_for_permission_profile(
+        &self,
+        permission_profile: &PermissionProfile,
+        cwd: &AbsolutePathBuf,
+    ) -> Option<FileSystemSandboxPolicy> {
         // Omit the derived split filesystem policy when it is equivalent to
         // the legacy sandbox policy. This keeps turn-context payloads stable
         // while both fields exist; once callers consume only the split policy,
         // this comparison and the legacy projection should go away.
+        let sandbox_policy = self.sandbox_policy_for_permission_profile(permission_profile, cwd);
         let legacy_file_system_sandbox_policy =
             FileSystemSandboxPolicy::from_legacy_sandbox_policy_for_cwd(
-                &self.sandbox_policy(),
-                #[allow(deprecated)]
-                &self.cwd,
+                &sandbox_policy,
+                cwd.as_path(),
             );
-        let file_system_sandbox_policy = self.file_system_sandbox_policy();
+        let file_system_sandbox_policy = permission_profile.file_system_sandbox_policy();
         (file_system_sandbox_policy != legacy_file_system_sandbox_policy)
             .then_some(file_system_sandbox_policy)
     }
@@ -365,6 +395,29 @@ impl TurnContext {
             effort: self.reasoning_effort.clone(),
             summary: ReasoningSummaryConfig::Auto,
         }
+    }
+
+    // Used by the model workspace-mutation tools introduced in a follow-up layer.
+    #[allow(dead_code)]
+    pub(crate) fn to_turn_context_item_with_runtime_workspace(
+        &self,
+        runtime_workspace: &RuntimeWorkspaceSnapshot,
+    ) -> TurnContextItem {
+        let mut item = self.to_turn_context_item();
+        item.cwd = runtime_workspace.cwd.to_path_buf();
+        item.workspace_roots = (!runtime_workspace.workspace_roots.is_empty())
+            .then_some(runtime_workspace.workspace_roots.clone());
+        item.sandbox_policy = self.sandbox_policy_for_permission_profile(
+            &runtime_workspace.permission_profile,
+            &runtime_workspace.cwd,
+        );
+        item.permission_profile = Some(runtime_workspace.permission_profile.clone());
+        item.file_system_sandbox_policy = self
+            .non_legacy_file_system_sandbox_policy_for_permission_profile(
+                &runtime_workspace.permission_profile,
+                &runtime_workspace.cwd,
+            );
+        item
     }
 
     fn turn_context_network_item(&self) -> Option<TurnContextNetworkItem> {
