@@ -49,6 +49,7 @@ fn mcp_prompt_auto_approval_honors_unrestricted_managed_profiles() {
         &PermissionProfile::Managed {
             file_system: ManagedFileSystemPermissions::Unrestricted,
             network: NetworkSandboxPolicy::Enabled,
+            macos: None,
         },
         McpPermissionPromptAutoApproveContext::default(),
     ));
@@ -57,6 +58,7 @@ fn mcp_prompt_auto_approval_honors_unrestricted_managed_profiles() {
         &PermissionProfile::Managed {
             file_system: ManagedFileSystemPermissions::Unrestricted,
             network: NetworkSandboxPolicy::Restricted,
+            macos: None,
         },
         McpPermissionPromptAutoApproveContext::default(),
     ));
@@ -70,6 +72,7 @@ fn mcp_prompt_auto_approval_honors_unrestricted_managed_profiles() {
         &PermissionProfile::Managed {
             file_system: ManagedFileSystemPermissions::Unrestricted,
             network: NetworkSandboxPolicy::Enabled,
+            macos: None,
         },
         McpPermissionPromptAutoApproveContext::default(),
     ));
