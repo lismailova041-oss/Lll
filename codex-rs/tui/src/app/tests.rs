@@ -3116,9 +3116,20 @@ async fn side_fork_config_is_ephemeral_and_appends_developer_guardrails() {
     let original_approval_policy = app.config.permissions.approval_policy.value();
     let original_sandbox_policy = app.config.legacy_sandbox_policy();
 
-    let fork_config = app.side_fork_config();
+    let fork_config = app.side_fork_config().expect("side fork config");
 
     assert!(fork_config.ephemeral);
+    assert!(
+        [Feature::SpawnCsv, Feature::Collab, Feature::MultiAgentV2]
+            .into_iter()
+            .all(|feature| !fork_config.features.enabled(feature))
+    );
+    assert!(
+        app.chat_widget
+            .config_ref()
+            .features
+            .enabled(Feature::Collab)
+    );
     assert_eq!(
         fork_config.permissions.approval_policy.value(),
         original_approval_policy
@@ -3178,7 +3189,7 @@ async fn side_fork_config_inherits_parent_thread_runtime_settings() {
     app.chat_widget
         .set_approvals_reviewer(ApprovalsReviewer::AutoReview);
 
-    let fork_config = app.side_fork_config();
+    let fork_config = app.side_fork_config().expect("side fork config");
 
     assert_eq!(
         (
@@ -3198,6 +3209,26 @@ async fn side_fork_config_inherits_parent_thread_runtime_settings() {
             ApprovalsReviewer::AutoReview,
         )
     );
+}
+
+#[tokio::test]
+async fn side_remote_unavailable_message_snapshot() {
+    let (mut app, mut app_event_rx, _op_rx) = make_test_app_with_channels().await;
+
+    app.chat_widget
+        .add_error_message(super::side::SIDE_REMOTE_UNSUPPORTED_MESSAGE.to_string());
+
+    let cell = match app_event_rx.try_recv() {
+        Ok(AppEvent::InsertHistoryCell(cell)) => cell,
+        other => panic!("expected InsertHistoryCell event, got {other:?}"),
+    };
+    let rendered = cell
+        .display_lines(/*width*/ 80)
+        .into_iter()
+        .map(|line| line.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_app_snapshot!("side_remote_unavailable_message", rendered);
 }
 
 #[tokio::test]

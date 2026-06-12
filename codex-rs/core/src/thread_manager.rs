@@ -934,18 +934,20 @@ impl ThreadManager {
             InitialHistory::Forked(_) => history.forked_from_id(),
             InitialHistory::New | InitialHistory::Cleared => None,
         };
-        let multi_agent_version = self
+        let source_multi_agent_version = self
             .state
-            .effective_multi_agent_version_for_spawn(
+            .initial_multi_agent_version_for_spawn(
                 &history,
                 /*session_source*/ None,
                 /*parent_thread_id*/ None,
                 forked_from_thread_id,
-                &config,
             )
-            .await;
-        let interrupted_marker =
-            InterruptedTurnHistoryMarker::from_config_and_version(&config, multi_agent_version);
+            .await
+            .unwrap_or_else(|| config.multi_agent_version_from_features());
+        let interrupted_marker = InterruptedTurnHistoryMarker::from_config_and_version(
+            &config,
+            source_multi_agent_version,
+        );
         let history = fork_history_from_snapshot(snapshot, history, interrupted_marker);
         let environments = default_thread_environment_selections(
             self.state.environment_manager.as_ref(),
@@ -1078,14 +1080,36 @@ impl ThreadManagerState {
         forked_from_thread_id: Option<ThreadId>,
         config: &Config,
     ) -> MultiAgentVersion {
-        self.initial_multi_agent_version_for_spawn(
+        self.preselected_multi_agent_version_for_spawn(
             initial_history,
             session_source,
             parent_thread_id,
             forked_from_thread_id,
+            config,
         )
         .await
         .unwrap_or_else(|| config.multi_agent_version_from_features())
+    }
+
+    async fn preselected_multi_agent_version_for_spawn(
+        &self,
+        initial_history: &InitialHistory,
+        session_source: Option<&SessionSource>,
+        parent_thread_id: Option<ThreadId>,
+        forked_from_thread_id: Option<ThreadId>,
+        config: &Config,
+    ) -> Option<MultiAgentVersion> {
+        if config.multi_agent_version_from_features() == MultiAgentVersion::Disabled {
+            Some(MultiAgentVersion::Disabled)
+        } else {
+            self.initial_multi_agent_version_for_spawn(
+                initial_history,
+                session_source,
+                parent_thread_id,
+                forked_from_thread_id,
+            )
+            .await
+        }
     }
 
     async fn initial_multi_agent_version_for_spawn(
@@ -1392,11 +1416,12 @@ impl ThreadManagerState {
             .await;
         let tracked_session_source = session_source.clone();
         let multi_agent_version = self
-            .initial_multi_agent_version_for_spawn(
+            .preselected_multi_agent_version_for_spawn(
                 &initial_history,
                 Some(&session_source),
                 parent_thread_id,
                 forked_from_thread_id,
+                &config,
             )
             .await;
         let CodexSpawnOk {

@@ -112,6 +112,7 @@ use codex_app_server_protocol::TurnStartResponse;
 use codex_app_server_protocol::TurnSteerParams;
 use codex_app_server_protocol::TurnSteerResponse;
 use codex_app_server_protocol::UserInput;
+use codex_features::Feature;
 use codex_otel::TelemetryAuthMode;
 use codex_protocol::ThreadId;
 use codex_protocol::approvals::GuardianAssessmentEvent;
@@ -1359,6 +1360,15 @@ fn config_request_overrides_from_config(
     if config.bypass_hook_trust {
         overrides.insert("bypass_hook_trust".to_string(), true.into());
     }
+    let multi_agent_features = [Feature::SpawnCsv, Feature::Collab, Feature::MultiAgentV2];
+    if multi_agent_features
+        .into_iter()
+        .all(|feature| !config.features.enabled(feature))
+    {
+        for feature in multi_agent_features {
+            overrides.insert(format!("features.{}", feature.key()), false.into());
+        }
+    }
     Some(overrides)
 }
 
@@ -2222,6 +2232,12 @@ mod tests {
             .expect("test web search mode should be allowed");
         config.bypass_hook_trust = true;
         config.service_tier = Some(ServiceTier::Fast.request_value().to_string());
+        for feature in [Feature::SpawnCsv, Feature::Collab, Feature::MultiAgentV2] {
+            config
+                .features
+                .disable(feature)
+                .expect("test config should allow feature update");
+        }
         let thread_id = ThreadId::new();
 
         let start = thread_start_params_from_config(
@@ -2255,6 +2271,9 @@ mod tests {
             ("personality".to_string(), string("pragmatic")),
             ("web_search".to_string(), string("disabled")),
             ("bypass_hook_trust".to_string(), true.into()),
+            ("features.enable_fanout".to_string(), false.into()),
+            ("features.multi_agent".to_string(), false.into()),
+            ("features.multi_agent_v2".to_string(), false.into()),
         ]);
         assert_eq!(start.config, Some(expected_config.clone()));
         assert_eq!(resume.config, Some(expected_config.clone()));
