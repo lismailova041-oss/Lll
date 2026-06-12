@@ -1994,6 +1994,7 @@ dependencies = [
  "codex-rollout",
  "codex-sandboxing",
  "codex-shell-command",
+ "codex-skill-search-extension",
  "codex-skills-extension",
  "codex-state",
  "codex-thread-store",
@@ -2634,6 +2635,7 @@ dependencies = [
  "codex-sandboxing",
  "codex-shell-command",
  "codex-shell-escalation",
+ "codex-skill-search-extension",
  "codex-state",
  "codex-terminal-detection",
  "codex-test-binary-support",
@@ -3307,6 +3309,7 @@ dependencies = [
  "codex-login",
  "codex-protocol",
  "codex-shell-command",
+ "codex-skill-search-extension",
  "codex-utils-absolute-path",
  "codex-utils-cli",
  "codex-utils-json-to-toml",
@@ -3823,6 +3826,24 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "codex-skill-search-extension"
+version = "0.0.0"
+dependencies = [
+ "bm25",
+ "codex-core",
+ "codex-core-skills",
+ "codex-extension-api",
+ "codex-features",
+ "codex-protocol",
+ "codex-tools",
+ "codex-utils-absolute-path",
+ "pretty_assertions",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
