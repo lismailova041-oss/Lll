@@ -142,6 +142,7 @@ mod managed_features;
 mod network_proxy_spec;
 mod otel;
 mod permissions;
+mod requirements;
 mod resolved_permission_profile;
 #[cfg(test)]
 mod schema;
@@ -1663,6 +1664,41 @@ pub async fn load_config_as_toml_with_cli_and_load_options(
     Ok(cfg)
 }
 
+/// Load the raw merged config needed to bootstrap cloud requirements, applying
+/// exact auth requirements from every layer available to this load.
+///
+/// The initial bootstrap call has no cloud loader, so system and MDM
+/// requirements determine how the cloud bundle is fetched. A later call may
+/// include cloud requirements, but those values cannot retroactively change
+/// the loader that fetched them.
+pub async fn load_bootstrap_config_as_toml_with_cli_and_load_options(
+    codex_home: &Path,
+    cwd: Option<&AbsolutePathBuf>,
+    cli_overrides: Vec<(String, TomlValue)>,
+    options: impl Into<ConfigLoadOptions>,
+) -> std::io::Result<ConfigToml> {
+    let config_layer_stack = load_config_layers_state(
+        LOCAL_FS.as_ref(),
+        codex_home,
+        cwd.cloned(),
+        &cli_overrides,
+        options,
+        &codex_config::NoopThreadConfigLoader,
+    )
+    .await?;
+
+    let merged_toml = config_layer_stack.effective_config();
+    let mut cfg = deserialize_config_toml_with_base(merged_toml, codex_home)?;
+    let requirements = config_layer_stack.requirements_toml();
+    if let Some(required) = requirements.cli_auth_credentials_store {
+        cfg.cli_auth_credentials_store = Some(required);
+    }
+    if let Some(required) = requirements.chatgpt_base_url.as_ref() {
+        cfg.chatgpt_base_url = Some(required.clone());
+    }
+    Ok(cfg)
+}
+
 pub fn deserialize_config_toml_with_base(
     root_value: TomlValue,
     config_base_dir: &Path,
@@ -2568,7 +2604,7 @@ impl Config {
 
     pub(crate) async fn load_config_with_layer_stack(
         fs: &dyn ExecutorFileSystem,
-        cfg: ConfigToml,
+        mut cfg: ConfigToml,
         overrides: ConfigOverrides,
         codex_home: AbsolutePathBuf,
         config_layer_stack: ConfigLayerStack,
@@ -2584,14 +2620,39 @@ impl Config {
 
         validate_model_providers(&cfg.model_providers)
             .map_err(|message| std::io::Error::new(std::io::ErrorKind::InvalidInput, message))?;
-        // Ensure that every field of ConfigRequirements is applied to the final
-        // Config.
+        let mut startup_warnings = config_layer_stack
+            .startup_warnings()
+            .unwrap_or_default()
+            .to_vec();
+        let applied_config_requirements = requirements::apply_to_config(
+            &mut cfg,
+            config_layer_stack.requirements(),
+            &mut startup_warnings,
+        )?;
+        let configured_auth_restrictions =
+            requirements::ConfiguredAuthRestrictions::from_config(&cfg);
+
+        // Destructure every field to ensure ConfigRequirements additions are
+        // either applied above or handled while constructing the final Config.
         let ConfigRequirements {
             approval_policy: mut constrained_approval_policy,
             approvals_reviewer: mut constrained_approvals_reviewer,
             permission_profile: mut constrained_permission_profile,
             windows_sandbox_mode: mut constrained_windows_sandbox_mode,
             web_search_mode: mut constrained_web_search_mode,
+            allowed_login_methods: _,
+            allowed_chatgpt_workspaces: _,
+            cli_auth_credentials_store: _,
+            chatgpt_base_url: _,
+            sqlite_home: _,
+            log_dir: _,
+            model_catalog_json: _,
+            check_for_update_on_startup: _,
+            otel: _,
+            allow_login_shell: _,
+            shell_environment_policy: _,
+            feedback: _,
+            windows_sandbox_private_desktop: _,
             allow_managed_hooks_only: _,
             allow_appshots: _,
             computer_use: _,
@@ -2605,11 +2666,6 @@ impl Config {
             filesystem: filesystem_requirements,
             guardian_policy_config_source: _,
         } = config_layer_stack.requirements().clone();
-
-        let mut startup_warnings = config_layer_stack
-            .startup_warnings()
-            .unwrap_or_default()
-            .to_vec();
 
         // Destructure ConfigOverrides fully to ensure all overrides are applied.
         let ConfigOverrides {
@@ -3186,20 +3242,16 @@ impl Config {
 
         let use_experimental_unified_exec_tool = features.enabled(Feature::UnifiedExec);
 
-        let forced_chatgpt_workspace_id = cfg
-            .forced_chatgpt_workspace_id
-            .clone()
-            .map(codex_config::config_toml::ForcedChatgptWorkspaceIds::into_vec)
-            .map(|values| {
-                values
-                    .into_iter()
-                    .map(|value| value.trim().to_string())
-                    .filter(|value| !value.is_empty())
-                    .collect::<Vec<_>>()
-            })
-            .filter(|values| !values.is_empty());
-
-        let forced_login_method = cfg.forced_login_method;
+        let requirements::ResolvedAuthRestrictions {
+            forced_login_method,
+            forced_chatgpt_workspace_id,
+        } = requirements::resolve_auth_restrictions(
+            configured_auth_restrictions,
+            config_layer_stack.requirements(),
+        )?;
+        let requirements::AppliedConfigRequirements {
+            auth_credentials_store,
+        } = applied_config_requirements;
 
         let model = model.or(cfg.model);
         let notices = cfg.notice.unwrap_or_default();
@@ -3459,10 +3511,8 @@ impl Config {
             include_environment_context,
             // The config.toml omits "_mode" because it's a config file. However, "_mode"
             // is important in code to differentiate the mode from the store implementation.
-            cli_auth_credentials_store_mode: resolve_cli_auth_credentials_store_mode(
-                cfg.cli_auth_credentials_store.unwrap_or_default(),
-                env!("CARGO_PKG_VERSION"),
-            ),
+            cli_auth_credentials_store_mode: auth_credentials_store
+                .resolve(cfg.cli_auth_credentials_store.unwrap_or_default()),
             mcp_servers,
             // The config.toml omits "_mode" because it's a config file. However, "_mode"
             // is important in code to differentiate the mode from the store implementation.

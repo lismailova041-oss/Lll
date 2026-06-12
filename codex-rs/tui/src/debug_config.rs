@@ -774,6 +774,7 @@ mod tests {
             enforce_residency: Some(ResidencyRequirement::Us),
             network: None,
             permissions: None,
+            ..ConfigRequirementsToml::default()
         };
 
         let user_file = if cfg!(windows) {
@@ -1124,6 +1125,7 @@ approval_policy = "never"
             enforce_residency: None,
             network: None,
             permissions: None,
+            ..ConfigRequirementsToml::default()
         };
 
         let stack = ConfigLayerStack::new(Vec::new(), requirements, requirements_toml)

@@ -20,6 +20,10 @@ use crate::ConstraintError;
 use crate::ManagedHooksRequirementsToml;
 use crate::mcp_types::AppToolApproval;
 use crate::permissions_toml::PermissionProfileToml;
+use crate::types::AuthCredentialsStoreMode;
+use crate::types::FeedbackConfigToml;
+use crate::types::OtelConfigToml;
+use crate::types::ShellEnvironmentPolicyToml;
 use crate::types::WindowsSandboxModeToml;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,10 +146,23 @@ impl<T> std::ops::DerefMut for ConstrainedWithSource<T> {
 /// normalization.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConfigRequirements {
+    pub allowed_login_methods: Option<Sourced<BTreeMap<String, bool>>>,
+    pub allowed_chatgpt_workspaces: Option<Sourced<BTreeMap<String, bool>>>,
+    pub cli_auth_credentials_store: Option<Sourced<AuthCredentialsStoreMode>>,
+    pub chatgpt_base_url: Option<Sourced<String>>,
+    pub sqlite_home: Option<Sourced<AbsolutePathBuf>>,
+    pub log_dir: Option<Sourced<AbsolutePathBuf>>,
+    pub model_catalog_json: Option<Sourced<AbsolutePathBuf>>,
+    pub check_for_update_on_startup: Option<Sourced<bool>>,
+    pub otel: Option<Sourced<OtelConfigToml>>,
+    pub allow_login_shell: Option<Sourced<bool>>,
+    pub shell_environment_policy: Option<Sourced<ShellEnvironmentPolicyToml>>,
+    pub feedback: Option<Sourced<FeedbackConfigToml>>,
     pub approval_policy: ConstrainedWithSource<AskForApproval>,
     pub approvals_reviewer: ConstrainedWithSource<ApprovalsReviewer>,
     pub permission_profile: ConstrainedWithSource<PermissionProfile>,
     pub windows_sandbox_mode: ConstrainedWithSource<Option<WindowsSandboxModeToml>>,
+    pub windows_sandbox_private_desktop: Option<Sourced<bool>>,
     pub web_search_mode: ConstrainedWithSource<WebSearchMode>,
     pub allow_managed_hooks_only: Option<Sourced<bool>>,
     pub allow_appshots: Option<Sourced<bool>>,
@@ -167,6 +184,18 @@ pub struct ConfigRequirements {
 impl Default for ConfigRequirements {
     fn default() -> Self {
         Self {
+            allowed_login_methods: None,
+            allowed_chatgpt_workspaces: None,
+            cli_auth_credentials_store: None,
+            chatgpt_base_url: None,
+            sqlite_home: None,
+            log_dir: None,
+            model_catalog_json: None,
+            check_for_update_on_startup: None,
+            otel: None,
+            allow_login_shell: None,
+            shell_environment_policy: None,
+            feedback: None,
             approval_policy: ConstrainedWithSource::new(
                 Constrained::allow_any_from_default(),
                 /*source*/ None,
@@ -183,6 +212,7 @@ impl Default for ConfigRequirements {
                 Constrained::allow_any(/*initial_value*/ None),
                 /*source*/ None,
             ),
+            windows_sandbox_private_desktop: None,
             web_search_mode: ConstrainedWithSource::new(
                 Constrained::allow_any(WebSearchMode::Cached),
                 /*source*/ None,
@@ -714,11 +744,12 @@ impl ComputerUseRequirementsToml {
 #[derive(Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct WindowsRequirementsToml {
     pub allowed_sandbox_implementations: Option<Vec<WindowsSandboxModeToml>>,
+    pub sandbox_private_desktop: Option<bool>,
 }
 
 impl WindowsRequirementsToml {
     pub fn is_empty(&self) -> bool {
-        self.allowed_sandbox_implementations.is_none()
+        self.allowed_sandbox_implementations.is_none() && self.sandbox_private_desktop.is_none()
     }
 }
 
@@ -819,6 +850,18 @@ pub(crate) fn merge_app_requirements_descending(
 /// Base config deserialized from system `requirements.toml` or MDM.
 #[derive(Deserialize, Debug, Clone, Default, PartialEq)]
 pub struct ConfigRequirementsToml {
+    pub allowed_login_methods: Option<BTreeMap<String, bool>>,
+    pub allowed_chatgpt_workspaces: Option<BTreeMap<String, bool>>,
+    pub cli_auth_credentials_store: Option<AuthCredentialsStoreMode>,
+    pub chatgpt_base_url: Option<String>,
+    pub sqlite_home: Option<AbsolutePathBuf>,
+    pub log_dir: Option<AbsolutePathBuf>,
+    pub model_catalog_json: Option<AbsolutePathBuf>,
+    pub check_for_update_on_startup: Option<bool>,
+    pub otel: Option<OtelConfigToml>,
+    pub allow_login_shell: Option<bool>,
+    pub shell_environment_policy: Option<ShellEnvironmentPolicyToml>,
+    pub feedback: Option<FeedbackConfigToml>,
     pub allowed_approval_policies: Option<Vec<AskForApproval>>,
     pub allowed_approvals_reviewers: Option<Vec<ApprovalsReviewer>>,
     pub allowed_sandbox_modes: Option<Vec<SandboxModeRequirement>>,
@@ -874,6 +917,18 @@ impl<T> std::ops::Deref for Sourced<T> {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ConfigRequirementsWithSources {
+    pub allowed_login_methods: Option<Sourced<BTreeMap<String, bool>>>,
+    pub allowed_chatgpt_workspaces: Option<Sourced<BTreeMap<String, bool>>>,
+    pub cli_auth_credentials_store: Option<Sourced<AuthCredentialsStoreMode>>,
+    pub chatgpt_base_url: Option<Sourced<String>>,
+    pub sqlite_home: Option<Sourced<AbsolutePathBuf>>,
+    pub log_dir: Option<Sourced<AbsolutePathBuf>>,
+    pub model_catalog_json: Option<Sourced<AbsolutePathBuf>>,
+    pub check_for_update_on_startup: Option<Sourced<bool>>,
+    pub otel: Option<Sourced<OtelConfigToml>>,
+    pub allow_login_shell: Option<Sourced<bool>>,
+    pub shell_environment_policy: Option<Sourced<ShellEnvironmentPolicyToml>>,
+    pub feedback: Option<Sourced<FeedbackConfigToml>>,
     pub allowed_approval_policies: Option<Sourced<Vec<AskForApproval>>>,
     pub allowed_approvals_reviewers: Option<Sourced<Vec<ApprovalsReviewer>>>,
     pub allowed_sandbox_modes: Option<Sourced<Vec<SandboxModeRequirement>>>,
@@ -915,6 +970,18 @@ impl ConfigRequirementsWithSources {
         // Destructure without `..` so adding fields to `ConfigRequirementsToml`
         // forces this merge logic to be updated.
         let ConfigRequirementsToml {
+            allowed_login_methods: _,
+            allowed_chatgpt_workspaces: _,
+            cli_auth_credentials_store: _,
+            chatgpt_base_url: _,
+            sqlite_home: _,
+            log_dir: _,
+            model_catalog_json: _,
+            check_for_update_on_startup: _,
+            otel: _,
+            allow_login_shell: _,
+            shell_environment_policy: _,
+            feedback: _,
             allowed_approval_policies: _,
             allowed_approvals_reviewers: _,
             allowed_sandbox_modes: _,
@@ -951,6 +1018,18 @@ impl ConfigRequirementsWithSources {
             other,
             source,
             {
+                allowed_login_methods,
+                allowed_chatgpt_workspaces,
+                cli_auth_credentials_store,
+                chatgpt_base_url,
+                sqlite_home,
+                log_dir,
+                model_catalog_json,
+                check_for_update_on_startup,
+                otel,
+                allow_login_shell,
+                shell_environment_policy,
+                feedback,
                 allowed_approval_policies,
                 allowed_approvals_reviewers,
                 allowed_sandbox_modes,
@@ -984,6 +1063,18 @@ impl ConfigRequirementsWithSources {
 
     pub fn into_toml(self) -> ConfigRequirementsToml {
         let ConfigRequirementsWithSources {
+            allowed_login_methods,
+            allowed_chatgpt_workspaces,
+            cli_auth_credentials_store,
+            chatgpt_base_url,
+            sqlite_home,
+            log_dir,
+            model_catalog_json,
+            check_for_update_on_startup,
+            otel,
+            allow_login_shell,
+            shell_environment_policy,
+            feedback,
             allowed_approval_policies,
             allowed_approvals_reviewers,
             allowed_sandbox_modes,
@@ -1006,6 +1097,18 @@ impl ConfigRequirementsWithSources {
             guardian_policy_config,
         } = self;
         ConfigRequirementsToml {
+            allowed_login_methods: allowed_login_methods.map(|sourced| sourced.value),
+            allowed_chatgpt_workspaces: allowed_chatgpt_workspaces.map(|sourced| sourced.value),
+            cli_auth_credentials_store: cli_auth_credentials_store.map(|sourced| sourced.value),
+            chatgpt_base_url: chatgpt_base_url.map(|sourced| sourced.value),
+            sqlite_home: sqlite_home.map(|sourced| sourced.value),
+            log_dir: log_dir.map(|sourced| sourced.value),
+            model_catalog_json: model_catalog_json.map(|sourced| sourced.value),
+            check_for_update_on_startup: check_for_update_on_startup.map(|sourced| sourced.value),
+            otel: otel.map(|sourced| sourced.value),
+            allow_login_shell: allow_login_shell.map(|sourced| sourced.value),
+            shell_environment_policy: shell_environment_policy.map(|sourced| sourced.value),
+            feedback: feedback.map(|sourced| sourced.value),
             allowed_approval_policies: allowed_approval_policies.map(|sourced| sourced.value),
             allowed_approvals_reviewers: allowed_approvals_reviewers.map(|sourced| sourced.value),
             allowed_sandbox_modes: allowed_sandbox_modes.map(|sourced| sourced.value),
@@ -1095,7 +1198,28 @@ impl ConfigRequirementsToml {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.allowed_approval_policies.is_none()
+        self.allowed_login_methods.is_none()
+            && self.allowed_chatgpt_workspaces.is_none()
+            && self.cli_auth_credentials_store.is_none()
+            && self.chatgpt_base_url.is_none()
+            && self.sqlite_home.is_none()
+            && self.log_dir.is_none()
+            && self.model_catalog_json.is_none()
+            && self.check_for_update_on_startup.is_none()
+            && self
+                .otel
+                .as_ref()
+                .is_none_or(|otel| otel == &OtelConfigToml::default())
+            && self.allow_login_shell.is_none()
+            && self
+                .shell_environment_policy
+                .as_ref()
+                .is_none_or(|policy| policy == &ShellEnvironmentPolicyToml::default())
+            && self
+                .feedback
+                .as_ref()
+                .is_none_or(|feedback| feedback == &FeedbackConfigToml::default())
+            && self.allowed_approval_policies.is_none()
             && self.allowed_approvals_reviewers.is_none()
             && self.allowed_sandbox_modes.is_none()
             && self.allowed_permission_profiles.is_none()
@@ -1148,6 +1272,18 @@ impl TryFrom<ConfigRequirementsWithSources> for ConfigRequirements {
         // config loading and requirements API projection. The normalized
         // constraints below only need the compiled PermissionProfile envelope.
         let ConfigRequirementsWithSources {
+            allowed_login_methods,
+            allowed_chatgpt_workspaces,
+            cli_auth_credentials_store,
+            chatgpt_base_url,
+            sqlite_home,
+            log_dir,
+            model_catalog_json,
+            check_for_update_on_startup,
+            otel,
+            allow_login_shell,
+            shell_environment_policy,
+            feedback,
             allowed_approval_policies,
             allowed_approvals_reviewers,
             allowed_sandbox_modes,
@@ -1169,6 +1305,37 @@ impl TryFrom<ConfigRequirementsWithSources> for ConfigRequirements {
             permissions,
             guardian_policy_config,
         } = toml;
+
+        if let Some(Sourced {
+            value: methods,
+            source,
+        }) = &allowed_login_methods
+            && let Some(unknown) = methods
+                .keys()
+                .find(|method| method.as_str() != "api" && method.as_str() != "chatgpt")
+        {
+            return Err(ConstraintError::InvalidValue {
+                field_name: "allowed_login_methods",
+                candidate: unknown.clone(),
+                allowed: "[\"api\", \"chatgpt\"]".to_string(),
+                requirement_source: source.clone(),
+            });
+        }
+        if let Some(Sourced {
+            value: workspaces,
+            source,
+        }) = &allowed_chatgpt_workspaces
+            && let Some(empty) = workspaces
+                .keys()
+                .find(|workspace| workspace.trim().is_empty())
+        {
+            return Err(ConstraintError::InvalidValue {
+                field_name: "allowed_chatgpt_workspaces",
+                candidate: empty.clone(),
+                allowed: "non-empty workspace identifiers".to_string(),
+                requirement_source: source.clone(),
+            });
+        }
 
         let approval_policy = match allowed_approval_policies {
             Some(Sourced {
@@ -1267,42 +1434,60 @@ impl TryFrom<ConfigRequirementsWithSources> for ConfigRequirements {
                 /*source*/ None,
             ),
         };
-        let windows_sandbox_mode = match windows {
+        let (windows_sandbox_mode, windows_sandbox_private_desktop) = match windows {
             Some(Sourced {
                 value:
                     WindowsRequirementsToml {
-                        allowed_sandbox_implementations: Some(implementations),
+                        allowed_sandbox_implementations,
+                        sandbox_private_desktop,
                     },
                 source: requirement_source,
             }) => {
-                if implementations.is_empty() {
-                    return Err(ConstraintError::empty_field(
-                        "windows.allowed_sandbox_implementations",
-                    ));
-                }
-                // Prefer elevated when both Windows sandbox implementations are allowed.
-                let initial_value = if implementations.contains(&WindowsSandboxModeToml::Elevated) {
-                    WindowsSandboxModeToml::Elevated
-                } else {
-                    WindowsSandboxModeToml::Unelevated
-                };
+                let sandbox_private_desktop = sandbox_private_desktop
+                    .map(|value| Sourced::new(value, requirement_source.clone()));
+                let sandbox_mode = match allowed_sandbox_implementations {
+                    Some(implementations) => {
+                        if implementations.is_empty() {
+                            return Err(ConstraintError::empty_field(
+                                "windows.allowed_sandbox_implementations",
+                            ));
+                        }
+                        // Prefer elevated when both Windows sandbox implementations are allowed.
+                        let initial_value =
+                            if implementations.contains(&WindowsSandboxModeToml::Elevated) {
+                                WindowsSandboxModeToml::Elevated
+                            } else {
+                                WindowsSandboxModeToml::Unelevated
+                            };
 
-                let requirement_source_for_error = requirement_source.clone();
-                let constrained =
-                    Constrained::new(Some(initial_value), move |candidate| match candidate {
-                        Some(candidate) if implementations.contains(candidate) => Ok(()),
-                        _ => Err(ConstraintError::InvalidValue {
-                            field_name: "windows.sandbox",
-                            candidate: format!("{candidate:?}"),
-                            allowed: format!("{implementations:?}"),
-                            requirement_source: requirement_source_for_error.clone(),
-                        }),
-                    })?;
-                ConstrainedWithSource::new(constrained, Some(requirement_source))
+                        let requirement_source_for_error = requirement_source.clone();
+                        let constrained = Constrained::new(
+                            Some(initial_value),
+                            move |candidate| match candidate {
+                                Some(candidate) if implementations.contains(candidate) => Ok(()),
+                                _ => Err(ConstraintError::InvalidValue {
+                                    field_name: "windows.sandbox",
+                                    candidate: format!("{candidate:?}"),
+                                    allowed: format!("{implementations:?}"),
+                                    requirement_source: requirement_source_for_error.clone(),
+                                }),
+                            },
+                        )?;
+                        ConstrainedWithSource::new(constrained, Some(requirement_source))
+                    }
+                    None => ConstrainedWithSource::new(
+                        Constrained::allow_any(/*initial_value*/ None),
+                        /*source*/ None,
+                    ),
+                };
+                (sandbox_mode, sandbox_private_desktop)
             }
-            Some(_) | None => ConstrainedWithSource::new(
-                Constrained::allow_any(/*initial_value*/ None),
-                /*source*/ None,
+            None => (
+                ConstrainedWithSource::new(
+                    Constrained::allow_any(/*initial_value*/ None),
+                    /*source*/ None,
+                ),
+                None,
             ),
         };
         let exec_policy = match rules {
@@ -1427,10 +1612,23 @@ impl TryFrom<ConfigRequirementsWithSources> for ConfigRequirements {
         });
         let guardian_policy_config_source = guardian_policy_config.map(|sourced| sourced.source);
         Ok(ConfigRequirements {
+            allowed_login_methods,
+            allowed_chatgpt_workspaces,
+            cli_auth_credentials_store,
+            chatgpt_base_url,
+            sqlite_home,
+            log_dir,
+            model_catalog_json,
+            check_for_update_on_startup,
+            otel,
+            allow_login_shell,
+            shell_environment_policy,
+            feedback,
             approval_policy,
             approvals_reviewer,
             permission_profile,
             windows_sandbox_mode,
+            windows_sandbox_private_desktop,
             web_search_mode,
             allow_managed_hooks_only,
             allow_appshots,
@@ -1515,62 +1713,9 @@ mod tests {
     }
 
     fn with_unknown_source(toml: ConfigRequirementsToml) -> ConfigRequirementsWithSources {
-        let ConfigRequirementsToml {
-            allowed_approval_policies,
-            allowed_approvals_reviewers,
-            allowed_sandbox_modes,
-            allowed_permission_profiles,
-            default_permissions,
-            remote_sandbox_config: _,
-            allowed_web_search_modes,
-            allow_managed_hooks_only,
-            allow_appshots,
-            computer_use,
-            windows,
-            feature_requirements,
-            hooks,
-            mcp_servers,
-            plugins,
-            apps,
-            rules,
-            enforce_residency,
-            network,
-            permissions,
-            guardian_policy_config,
-        } = toml;
-        ConfigRequirementsWithSources {
-            allowed_approval_policies: allowed_approval_policies
-                .map(|value| Sourced::new(value, RequirementSource::Unknown)),
-            allowed_approvals_reviewers: allowed_approvals_reviewers
-                .map(|value| Sourced::new(value, RequirementSource::Unknown)),
-            allowed_sandbox_modes: allowed_sandbox_modes
-                .map(|value| Sourced::new(value, RequirementSource::Unknown)),
-            allowed_permission_profiles: allowed_permission_profiles
-                .map(|value| Sourced::new(value, RequirementSource::Unknown)),
-            default_permissions: default_permissions
-                .map(|value| Sourced::new(value, RequirementSource::Unknown)),
-            allowed_web_search_modes: allowed_web_search_modes
-                .map(|value| Sourced::new(value, RequirementSource::Unknown)),
-            allow_managed_hooks_only: allow_managed_hooks_only
-                .map(|value| Sourced::new(value, RequirementSource::Unknown)),
-            allow_appshots: allow_appshots
-                .map(|value| Sourced::new(value, RequirementSource::Unknown)),
-            computer_use: computer_use.map(|value| Sourced::new(value, RequirementSource::Unknown)),
-            windows: windows.map(|value| Sourced::new(value, RequirementSource::Unknown)),
-            feature_requirements: feature_requirements
-                .map(|value| Sourced::new(value, RequirementSource::Unknown)),
-            hooks: hooks.map(|value| Sourced::new(value, RequirementSource::Unknown)),
-            mcp_servers: mcp_servers.map(|value| Sourced::new(value, RequirementSource::Unknown)),
-            plugins: plugins.map(|value| Sourced::new(value, RequirementSource::Unknown)),
-            apps: apps.map(|value| Sourced::new(value, RequirementSource::Unknown)),
-            rules: rules.map(|value| Sourced::new(value, RequirementSource::Unknown)),
-            enforce_residency: enforce_residency
-                .map(|value| Sourced::new(value, RequirementSource::Unknown)),
-            network: network.map(|value| Sourced::new(value, RequirementSource::Unknown)),
-            permissions: permissions.map(|value| Sourced::new(value, RequirementSource::Unknown)),
-            guardian_policy_config: guardian_policy_config
-                .map(|value| Sourced::new(value, RequirementSource::Unknown)),
-        }
+        let mut sourced = ConfigRequirementsWithSources::default();
+        sourced.merge_unset_fields(RequirementSource::Unknown, toml);
+        sourced
     }
 
     #[test]
@@ -1708,7 +1853,50 @@ mod tests {
     }
 
     #[test]
-    fn merge_unset_fields_copies_every_field_and_sets_sources() {
+    fn normalize_rejects_unknown_login_method() -> Result<()> {
+        let config: ConfigRequirementsToml = from_str(
+            r#"
+                [allowed_login_methods]
+                chatgpt = true
+                sso = true
+            "#,
+        )?;
+
+        assert_eq!(
+            ConfigRequirements::try_from(with_unknown_source(config)),
+            Err(ConstraintError::InvalidValue {
+                field_name: "allowed_login_methods",
+                candidate: "sso".to_string(),
+                allowed: "[\"api\", \"chatgpt\"]".to_string(),
+                requirement_source: RequirementSource::Unknown,
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn normalize_rejects_blank_chatgpt_workspace_id() -> Result<()> {
+        let config: ConfigRequirementsToml = from_str(
+            r#"
+                [allowed_chatgpt_workspaces]
+                "   " = true
+            "#,
+        )?;
+
+        assert_eq!(
+            ConfigRequirements::try_from(with_unknown_source(config)),
+            Err(ConstraintError::InvalidValue {
+                field_name: "allowed_chatgpt_workspaces",
+                candidate: "   ".to_string(),
+                allowed: "non-empty workspace identifiers".to_string(),
+                requirement_source: RequirementSource::Unknown,
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn merge_unset_fields_copies_every_field() {
         let mut target = ConfigRequirementsWithSources::default();
         let source = RequirementSource::LegacyManagedConfigTomlFromMdm;
 
@@ -1729,25 +1917,57 @@ mod tests {
         let computer_use = ComputerUseRequirementsToml {
             allow_locked_computer_use: Some(false),
         };
+        let allowed_login_methods =
+            BTreeMap::from([("api".to_string(), true), ("chatgpt".to_string(), false)]);
+        let allowed_chatgpt_workspaces = BTreeMap::from([("workspace-1".to_string(), true)]);
+        let sqlite_home = AbsolutePathBuf::try_from(std::env::temp_dir().join("sqlite"))
+            .expect("absolute sqlite home");
+        let log_dir = AbsolutePathBuf::try_from(std::env::temp_dir().join("logs"))
+            .expect("absolute log directory");
+        let model_catalog_json =
+            AbsolutePathBuf::try_from(std::env::temp_dir().join("managed-model-catalog.json"))
+                .expect("absolute model catalog path");
+        let otel = OtelConfigToml {
+            log_user_prompt: Some(false),
+            ..Default::default()
+        };
+        let shell_environment_policy = ShellEnvironmentPolicyToml {
+            ignore_default_excludes: Some(false),
+            ..Default::default()
+        };
+        let feedback = FeedbackConfigToml {
+            enabled: Some(false),
+        };
         let enforce_residency = ResidencyRequirement::Us;
-        let enforce_source = source.clone();
         let guardian_policy_config = "Use the company-managed guardian policy.".to_string();
 
         // Intentionally constructed without `..Default::default()` so adding a new field to
         // `ConfigRequirementsToml` forces this test to be updated.
         let other = ConfigRequirementsToml {
-            allowed_approval_policies: Some(allowed_approval_policies.clone()),
-            allowed_approvals_reviewers: Some(allowed_approvals_reviewers.clone()),
-            allowed_sandbox_modes: Some(allowed_sandbox_modes.clone()),
+            allowed_login_methods: Some(allowed_login_methods),
+            allowed_chatgpt_workspaces: Some(allowed_chatgpt_workspaces),
+            cli_auth_credentials_store: Some(AuthCredentialsStoreMode::Keyring),
+            chatgpt_base_url: Some("https://chatgpt.example.com".to_string()),
+            sqlite_home: Some(sqlite_home),
+            log_dir: Some(log_dir),
+            model_catalog_json: Some(model_catalog_json),
+            check_for_update_on_startup: Some(false),
+            otel: Some(otel),
+            allow_login_shell: Some(false),
+            shell_environment_policy: Some(shell_environment_policy),
+            feedback: Some(feedback),
+            allowed_approval_policies: Some(allowed_approval_policies),
+            allowed_approvals_reviewers: Some(allowed_approvals_reviewers),
+            allowed_sandbox_modes: Some(allowed_sandbox_modes),
             allowed_permission_profiles: Some(BTreeMap::from([("managed".to_string(), true)])),
             default_permissions: Some("managed".to_string()),
             remote_sandbox_config: None,
-            allowed_web_search_modes: Some(allowed_web_search_modes.clone()),
+            allowed_web_search_modes: Some(allowed_web_search_modes),
             allow_managed_hooks_only: Some(true),
             allow_appshots: Some(false),
-            computer_use: Some(computer_use.clone()),
+            computer_use: Some(computer_use),
             windows: None,
-            feature_requirements: Some(feature_requirements.clone()),
+            feature_requirements: Some(feature_requirements),
             hooks: None,
             mcp_servers: None,
             plugins: None,
@@ -1756,54 +1976,20 @@ mod tests {
             enforce_residency: Some(enforce_residency),
             network: None,
             permissions: None,
-            guardian_policy_config: Some(guardian_policy_config.clone()),
+            guardian_policy_config: Some(guardian_policy_config),
         };
 
+        let expected = other.clone();
         target.merge_unset_fields(source.clone(), other);
 
         assert_eq!(
-            target,
-            ConfigRequirementsWithSources {
-                allowed_approval_policies: Some(Sourced::new(
-                    allowed_approval_policies,
-                    source.clone()
-                )),
-                allowed_approvals_reviewers: Some(Sourced::new(
-                    allowed_approvals_reviewers,
-                    source.clone(),
-                )),
-                allowed_sandbox_modes: Some(Sourced::new(allowed_sandbox_modes, source.clone(),)),
-                allowed_permission_profiles: Some(Sourced::new(
-                    BTreeMap::from([("managed".to_string(), true)]),
-                    source.clone(),
-                )),
-                default_permissions: Some(Sourced::new("managed".to_string(), source.clone(),)),
-                allowed_web_search_modes: Some(Sourced::new(
-                    allowed_web_search_modes,
-                    enforce_source.clone(),
-                )),
-                allow_managed_hooks_only: Some(Sourced::new(
-                    /*value*/ true,
-                    enforce_source.clone(),
-                )),
-                allow_appshots: Some(Sourced::new(/*value*/ false, enforce_source.clone(),)),
-                computer_use: Some(Sourced::new(computer_use, enforce_source.clone())),
-                windows: None,
-                feature_requirements: Some(Sourced::new(
-                    feature_requirements,
-                    enforce_source.clone(),
-                )),
-                hooks: None,
-                mcp_servers: None,
-                plugins: None,
-                apps: None,
-                rules: None,
-                enforce_residency: Some(Sourced::new(enforce_residency, enforce_source)),
-                network: None,
-                permissions: None,
-                guardian_policy_config: Some(Sourced::new(guardian_policy_config, source)),
-            }
+            target
+                .allowed_login_methods
+                .as_ref()
+                .map(|required| &required.source),
+            Some(&source)
         );
+        assert_eq!(target.into_toml(), expected);
     }
 
     #[test]
@@ -1828,25 +2014,7 @@ mod tests {
                     vec![AskForApproval::OnRequest],
                     source_location,
                 )),
-                allowed_approvals_reviewers: None,
-                allowed_sandbox_modes: None,
-                allowed_permission_profiles: None,
-                default_permissions: None,
-                allowed_web_search_modes: None,
-                allow_managed_hooks_only: None,
-                allow_appshots: None,
-                computer_use: None,
-                windows: None,
-                feature_requirements: None,
-                hooks: None,
-                mcp_servers: None,
-                plugins: None,
-                apps: None,
-                rules: None,
-                enforce_residency: None,
-                network: None,
-                permissions: None,
-                guardian_policy_config: None,
+                ..Default::default()
             }
         );
         Ok(())
@@ -1881,25 +2049,7 @@ mod tests {
                     vec![AskForApproval::Never],
                     existing_source,
                 )),
-                allowed_approvals_reviewers: None,
-                allowed_sandbox_modes: None,
-                allowed_permission_profiles: None,
-                default_permissions: None,
-                allowed_web_search_modes: None,
-                allow_managed_hooks_only: None,
-                allow_appshots: None,
-                computer_use: None,
-                windows: None,
-                feature_requirements: None,
-                hooks: None,
-                mcp_servers: None,
-                plugins: None,
-                apps: None,
-                rules: None,
-                enforce_residency: None,
-                network: None,
-                permissions: None,
-                guardian_policy_config: None,
+                ..Default::default()
             }
         );
         Ok(())
