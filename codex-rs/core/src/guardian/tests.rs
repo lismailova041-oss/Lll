@@ -2471,7 +2471,7 @@ async fn guardian_ephemeral_retry_preserves_parallel_trunk_and_fork_history() ->
                 /*retry_reason*/ None
             )
             .await,
-            ReviewDecision::Approved
+            ReviewDecision::ApprovedForSession
         );
         session
             .record_conversation_items(
@@ -2572,7 +2572,7 @@ async fn guardian_ephemeral_retry_preserves_parallel_trunk_and_fork_history() ->
             Some("parallel follow-up".to_string()),
         )
         .await;
-        assert_eq!(third_decision, ReviewDecision::Approved);
+        assert_eq!(third_decision, ReviewDecision::ApprovedForSession);
         let requests = server.requests().await;
         assert_eq!(requests.len(), 4);
         let second_request_body = serde_json::from_slice::<serde_json::Value>(&requests[1])?;
@@ -2616,7 +2616,7 @@ async fn guardian_ephemeral_retry_preserves_parallel_trunk_and_fork_history() ->
         gate_tx
             .send(())
             .expect("second guardian review gate should still be open");
-        assert_eq!(second_review.await?, ReviewDecision::Approved);
+        assert_eq!(second_review.await?, ReviewDecision::ApprovedForSession);
         server.shutdown().await;
 
         Ok(())
