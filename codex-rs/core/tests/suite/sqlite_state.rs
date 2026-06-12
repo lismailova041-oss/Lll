@@ -7,7 +7,6 @@ use codex_features::Feature;
 use codex_login::CodexAuth;
 use codex_protocol::ThreadId;
 use codex_protocol::config_types::WebSearchMode;
-use codex_protocol::dynamic_tools::DynamicToolSpec;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::EventMsg;
@@ -117,18 +116,15 @@ async fn resume_restores_dynamic_tools_from_rollout_with_sqlite_enabled() -> Res
     )
     .await;
 
-    let dynamic_tool = DynamicToolSpec {
-        namespace: None,
-        name: "resume_lookup".to_string(),
-        description: "Look up a value after resume.".to_string(),
-        input_schema: json!({
-            "type": "object",
-            "properties": { "query": { "type": "string" } },
-            "required": ["query"],
-            "additionalProperties": false,
-        }),
-        defer_loading: false,
-    };
+    let namespace = "resume_tools";
+    let tool_name = "resume_lookup";
+    let tool_description = "Look up a value after resume.";
+    let input_schema = json!({
+        "type": "object",
+        "properties": { "query": { "type": "string" } },
+        "required": ["query"],
+        "additionalProperties": false,
+    });
     let mut builder = test_codex().with_config(|config| {
         config
             .features
@@ -138,7 +134,7 @@ async fn resume_restores_dynamic_tools_from_rollout_with_sqlite_enabled() -> Res
     let base_test = builder.build(&server).await?;
     let started = base_test
         .thread_manager
-        .start_thread_with_tools(base_test.config.clone(), vec![dynamic_tool.clone()])
+        .start_thread_with_tools(base_test.config.clone(), Vec::new())
         .await?;
     let rollout_path = started
         .session_configured
@@ -163,6 +159,29 @@ async fn resume_restores_dynamic_tools_from_rollout_with_sqlite_enabled() -> Res
         matches!(event, EventMsg::TurnComplete(_))
     })
     .await;
+    started.thread.submit(Op::Shutdown).await?;
+    wait_for_event(&started.thread, |event| {
+        matches!(event, EventMsg::ShutdownComplete)
+    })
+    .await;
+
+    let mut rollout_lines = fs::read_to_string(&rollout_path)?
+        .lines()
+        .map(serde_json::from_str::<serde_json::Value>)
+        .collect::<serde_json::Result<Vec<_>>>()?;
+    rollout_lines.first_mut().expect("session metadata line")["payload"]["dynamic_tools"] = json!([{
+        "namespace": namespace,
+        "name": tool_name,
+        "description": tool_description,
+        "inputSchema": input_schema,
+        "exposeToContext": true,
+    }]);
+    let rollout = rollout_lines
+        .iter()
+        .map(serde_json::to_string)
+        .collect::<serde_json::Result<Vec<_>>>()?
+        .join("\n");
+    fs::write(&rollout_path, format!("{rollout}\n"))?;
 
     let mut resume_builder = test_codex().with_config(|config| {
         config
@@ -182,17 +201,24 @@ async fn resume_restores_dynamic_tools_from_rollout_with_sqlite_enabled() -> Res
         .get("tools")
         .and_then(serde_json::Value::as_array)
         .expect("resumed request tools");
-    let restored_tool = tools
+    let restored_namespace = tools
         .iter()
-        .find(|tool| tool.get("name") == Some(&json!(dynamic_tool.name.as_str())))
-        .expect("dynamic tool should be restored from rollout metadata");
+        .find(|tool| tool.get("name") == Some(&json!(namespace)))
+        .expect("dynamic tool namespace should be restored from rollout metadata");
     assert_eq!(
-        restored_tool.get("description"),
-        Some(&json!(dynamic_tool.description.as_str()))
-    );
-    assert_eq!(
-        restored_tool.get("parameters"),
-        Some(&dynamic_tool.input_schema)
+        restored_namespace,
+        &json!({
+            "type": "namespace",
+            "name": namespace,
+            "description": "Tools in the resume_tools namespace.",
+            "tools": [{
+                "type": "function",
+                "name": tool_name,
+                "description": tool_description,
+                "strict": false,
+                "parameters": input_schema,
+            }],
+        })
     );
 
     Ok(())
