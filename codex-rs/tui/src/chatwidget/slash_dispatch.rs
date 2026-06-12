@@ -13,6 +13,10 @@ use crate::bottom_pane::slash_commands::ServiceTierCommand;
 use crate::bottom_pane::slash_commands::SlashCommandItem;
 use crate::bottom_pane::slash_commands::find_slash_command;
 use crate::goal_display::GOAL_USAGE;
+use crate::render::highlight::foreground_style_for_scopes;
+use crate::style::accent_style;
+use crate::style::table_separator_style;
+use ratatui::style::Styled;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SlashCommandDispatchSource {
@@ -34,6 +38,7 @@ const SIDE_SLASH_COMMAND_UNAVAILABLE_HINT: &str =
     "Press Ctrl+C to return to the main thread first.";
 const GOAL_USAGE_HINT: &str = "Example: /goal improve benchmark coverage";
 const RAW_USAGE: &str = "Usage: /raw [on|off]";
+const ADD_DIR_USAGE: &str = "Usage: /add-dir <path>";
 
 impl ChatWidget {
     /// Dispatch a bare slash command and record its staged local-history entry.
@@ -298,6 +303,42 @@ impl ChatWidget {
                     );
                 }
             }
+            SlashCommand::Cwd => {
+                let accent_style = accent_style();
+                let label_style =
+                    foreground_style_for_scopes(&["entity.name.type", "support.type", "variable"])
+                        .unwrap_or(accent_style);
+                let separator_style = table_separator_style();
+                let mut lines: Vec<Line<'static>> = vec![
+                    vec![
+                        "• ".set_style(separator_style),
+                        "Workspace".set_style(accent_style),
+                    ]
+                    .into(),
+                    vec![
+                        "  cwd    ".set_style(label_style),
+                        self.config.cwd.as_path().display().to_string().into(),
+                    ]
+                    .into(),
+                ];
+                let mut roots = self.config.workspace_roots.iter();
+                let first_root = roots
+                    .next()
+                    .map(|root| root.as_path().display().to_string())
+                    .unwrap_or_else(|| "(none)".to_string());
+                lines.push(vec!["  roots  ".set_style(label_style), first_root.into()].into());
+                lines.extend(roots.map(|root| {
+                    vec![
+                        "         ".set_style(separator_style),
+                        root.as_path().display().to_string().into(),
+                    ]
+                    .into()
+                }));
+                self.add_plain_history_lines(lines);
+            }
+            SlashCommand::AddDir => {
+                self.add_error_message(ADD_DIR_USAGE.to_string());
+            }
             SlashCommand::Side | SlashCommand::Btw => {
                 self.request_empty_side_conversation(cmd);
             }
@@ -432,18 +473,19 @@ impl ChatWidget {
                 self.add_hooks_output();
             }
             SlashCommand::Status => {
-                if self.should_prefetch_rate_limits() {
+                let (refreshing_rate_limits, request_id) = if self.should_prefetch_rate_limits() {
                     let request_id = self.next_status_refresh_request_id;
                     self.next_status_refresh_request_id =
                         self.next_status_refresh_request_id.wrapping_add(1);
-                    self.add_status_output(/*refreshing_rate_limits*/ true, Some(request_id));
+                    (true, Some(request_id))
+                } else {
+                    (false, None)
+                };
+                self.add_status_output(refreshing_rate_limits, request_id);
+                if let Some(request_id) = request_id {
                     self.app_event_tx.send(AppEvent::RefreshRateLimits {
                         origin: RateLimitRefreshOrigin::StatusCommand { request_id },
                     });
-                } else {
-                    self.add_status_output(
-                        /*refreshing_rate_limits*/ false, /*request_id*/ None,
-                    );
                 }
             }
             SlashCommand::Ide => {
@@ -829,6 +871,20 @@ impl ChatWidget {
                 self.app_event_tx
                     .send(AppEvent::BeginWindowsSandboxGrantReadRoot { path: args });
             }
+            SlashCommand::Cwd if !trimmed.is_empty() => {
+                self.app_event_tx.send(AppEvent::UpdateThreadWorkspace {
+                    operation:
+                        codex_app_server_protocol::WorkspaceMutationOperation::SetWorkingDirectory,
+                    path: args,
+                });
+            }
+            SlashCommand::AddDir if !trimmed.is_empty() => {
+                self.app_event_tx.send(AppEvent::UpdateThreadWorkspace {
+                    operation:
+                        codex_app_server_protocol::WorkspaceMutationOperation::AddWorkspaceRoot,
+                    path: args,
+                });
+            }
             SlashCommand::Pets
                 if matches!(
                     args.trim().to_ascii_lowercase().as_str(),
@@ -993,6 +1049,8 @@ impl ChatWidget {
             | SlashCommand::Rename
             | SlashCommand::TestApproval => QueueDrain::Continue,
             SlashCommand::Feedback
+            | SlashCommand::Cwd
+            | SlashCommand::AddDir
             | SlashCommand::New
             | SlashCommand::Archive
             | SlashCommand::Delete

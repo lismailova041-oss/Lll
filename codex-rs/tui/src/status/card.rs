@@ -107,6 +107,7 @@ struct StatusHistoryCell {
     model_name: String,
     model_details: Vec<String>,
     directory: PathBuf,
+    workspace_roots: Vec<AbsolutePathBuf>,
     permissions: String,
     agents_summary: Arc<RwLock<String>>,
     collaboration_mode: Option<String>,
@@ -308,7 +309,6 @@ impl StatusHistoryCell {
         let active_permission_profile = config.permissions.active_permission_profile();
         let sandbox =
             status_permission_summary(&permission_profile, &config.cwd, workspace_roots.as_slice());
-        let workspace_root_suffix = workspace_root_suffix(workspace_roots.as_slice(), &config.cwd);
         let approval = status_approval_label(approval_policy, config.approvals_reviewer, &approval);
         let permissions = status_permissions_label(
             active_permission_profile.as_ref(),
@@ -316,7 +316,6 @@ impl StatusHistoryCell {
             approval_policy,
             &sandbox,
             &approval,
-            workspace_root_suffix.as_deref(),
         );
         let model_provider = format_model_provider(config, runtime_model_provider_base_url);
         let show_chatgpt_usage_link = config.model_provider.requires_openai_auth;
@@ -356,6 +355,7 @@ impl StatusHistoryCell {
                 model_name,
                 model_details,
                 directory: config.cwd.to_path_buf(),
+                workspace_roots: config.workspace_roots.clone(),
                 permissions,
                 collaboration_mode: collaboration_mode.map(ToString::to_string),
                 model_provider,
@@ -600,29 +600,12 @@ fn status_permission_summary(
     summary
 }
 
-fn workspace_root_suffix(
-    workspace_roots: &[AbsolutePathBuf],
-    cwd: &AbsolutePathBuf,
-) -> Option<String> {
-    let extra_roots = workspace_roots
-        .iter()
-        .filter(|root| *root != cwd)
-        .map(|root| root.to_string_lossy().to_string())
-        .collect::<Vec<_>>();
-    if extra_roots.is_empty() {
-        None
-    } else {
-        Some(format!(" [{}]", extra_roots.join(", ")))
-    }
-}
-
 fn status_permissions_label(
     active_permission_profile: Option<&ActivePermissionProfile>,
     permission_profile: &PermissionProfile,
     approval_policy: AskForApproval,
     sandbox: &str,
     approval: &str,
-    workspace_root_suffix: Option<&str>,
 ) -> String {
     let active_id = active_permission_profile.map(|active| active.id.as_str());
     match active_id {
@@ -635,17 +618,9 @@ fn status_permissions_label(
             return format!("{label} ({approval})");
         }
         Some(BUILT_IN_PERMISSION_PROFILE_WORKSPACE) => match sandbox {
-            "workspace" => {
-                return format!(
-                    "Workspace{} ({approval})",
-                    workspace_root_suffix.unwrap_or("")
-                );
-            }
+            "workspace" => return format!("Workspace ({approval})"),
             "workspace with network access" => {
-                return format!(
-                    "Workspace with network access{} ({approval})",
-                    workspace_root_suffix.unwrap_or("")
-                );
+                return format!("Workspace with network access ({approval})");
             }
             _ => {}
         },
@@ -659,7 +634,6 @@ fn status_permissions_label(
             };
         }
         Some(id) => {
-            let sandbox = decorate_workspace_sandbox_label(sandbox, workspace_root_suffix);
             return format!("Profile {id} ({sandbox}, {approval})");
         }
         None => {}
@@ -669,25 +643,14 @@ fn status_permissions_label(
         return format!("Read Only ({approval})");
     }
     if approval_policy == AskForApproval::OnRequest && sandbox == "workspace" {
-        return format!(
-            "Workspace{} ({approval})",
-            workspace_root_suffix.unwrap_or("")
-        );
+        return format!("Workspace ({approval})");
     }
     if approval_policy == AskForApproval::Never
         && permission_profile == &PermissionProfile::Disabled
     {
         return "Full Access".to_string();
     }
-    let sandbox = decorate_workspace_sandbox_label(sandbox, workspace_root_suffix);
     format!("Custom ({sandbox}, {approval})")
-}
-
-fn decorate_workspace_sandbox_label(sandbox: &str, workspace_root_suffix: Option<&str>) -> String {
-    match workspace_root_suffix {
-        Some(suffix) if sandbox.starts_with("workspace") => format!("{sandbox}{suffix}"),
-        _ => sandbox.to_string(),
-    }
 }
 
 fn status_approval_label(
@@ -732,6 +695,11 @@ impl HistoryCell for StatusHistoryCell {
             }
         });
 
+        let additional_workspace_roots = self
+            .workspace_roots
+            .iter()
+            .filter(|root| root.as_path() != self.directory)
+            .collect::<Vec<_>>();
         let mut labels: Vec<String> = vec!["Model", "Directory", "Permissions", "Agents.md"]
             .into_iter()
             .map(str::to_string)
@@ -767,6 +735,9 @@ impl HistoryCell for StatusHistoryCell {
         }
         if self.collaboration_mode.is_some() {
             push_label(&mut labels, &mut seen, "Collaboration mode");
+        }
+        if !additional_workspace_roots.is_empty() {
+            push_label(&mut labels, &mut seen, "Workspace roots");
         }
         push_label(&mut labels, &mut seen, "Token usage");
         if self.token_usage.context_window.is_some() {
@@ -829,6 +800,22 @@ impl HistoryCell for StatusHistoryCell {
             lines.push(formatter.line("Model provider", vec![Span::from(model_provider.clone())]));
         }
         lines.push(formatter.line("Directory", vec![Span::from(directory_value)]));
+        let mut additional_workspace_roots = additional_workspace_roots.into_iter();
+        if let Some(first_root) = additional_workspace_roots.next() {
+            lines.push(formatter.line(
+                "Workspace roots",
+                vec![Span::from(format_directory_display(
+                    first_root.as_path(),
+                    Some(value_width),
+                ))],
+            ));
+            lines.extend(additional_workspace_roots.map(|root| {
+                formatter.continuation(vec![Span::from(format_directory_display(
+                    root.as_path(),
+                    Some(value_width),
+                ))])
+            }));
+        }
         lines.push(formatter.line("Permissions", vec![Span::from(self.permissions.clone())]));
         lines.push(formatter.line("Agents.md", vec![Span::from(agents_summary)]));
 
